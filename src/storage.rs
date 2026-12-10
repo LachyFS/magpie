@@ -1,13 +1,14 @@
+//! Native library storage: one `boards.json` plus owned image files, locked
+//! against concurrent writers and saved atomically.
+use crate::import;
 use crate::model::{ImageItem, Library};
 use anyhow::{Context, Result};
-use image::{GenericImageView, ImageReader};
 use std::{
     fs,
-    io::{Cursor, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
-use uuid::Uuid;
 
 #[derive(Clone)]
 pub struct Storage {
@@ -44,15 +45,11 @@ impl Storage {
         if !path.exists() {
             return Ok(Library::default());
         }
-        let library: Library = serde_json::from_slice(&fs::read(path)?)
-            .context("Couldn't read boards.json; it has been left untouched")?;
-        library.validate()?;
-        Ok(library)
+        Library::from_json(&fs::read(path)?)
     }
 
     pub fn save(&self, library: &Library) -> Result<()> {
-        library.validate()?;
-        let bytes = serde_json::to_vec_pretty(library)?;
+        let bytes = library.to_json()?;
         let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
@@ -66,7 +63,7 @@ impl Storage {
 
     pub fn import_path(&self, path: &Path) -> Result<ImageItem> {
         anyhow::ensure!(
-            fs::metadata(path)?.len() <= 100 * 1024 * 1024,
+            fs::metadata(path)?.len() <= import::MAX_IMAGE_BYTES as u64,
             "Images must be smaller than 100 MB"
         );
         let bytes = fs::read(path)?;
@@ -75,56 +72,18 @@ impl Storage {
     }
 
     pub fn import_bytes(&self, bytes: &[u8], name: &str) -> Result<ImageItem> {
-        anyhow::ensure!(
-            bytes.len() <= 100 * 1024 * 1024,
-            "Images must be smaller than 100 MB"
-        );
-        let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        let format = reader
-            .format()
-            .context("Unsupported image. Try PNG, JPEG, WebP, GIF, BMP, or TIFF.")?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(24000);
-        limits.max_image_height = Some(24000);
-        limits.max_alloc = Some(256 * 1024 * 1024);
-        reader.limits(limits);
-        let mut image = reader.decode().context("Couldn't decode this image")?;
-        // Respect phone/camera orientation before calculating the canvas aspect ratio.
-        if let Ok(mut decoder) = ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()?
-            .into_decoder()
-        {
-            use image::ImageDecoder;
-            if let Ok(orientation) = decoder.orientation() {
-                image.apply_orientation(orientation);
-            }
-        }
-        let (width, height) = image.dimensions();
-        anyhow::ensure!(width > 0 && height > 0, "Empty image");
-        let id = Uuid::new_v4();
-        let original = format!("{id}.{}", format.extensions_str()[0]);
-        let asset = format!("{id}-preview.png");
-        fs::write(self.asset(&original), bytes)?;
-        image
-            .thumbnail(2048, 2048)
-            .save_with_format(self.asset(&asset), image::ImageFormat::Png)?;
-        let scale = (360.0 / width as f64).min(420.0 / height as f64).min(1.0);
-        Ok(ImageItem {
-            id,
-            asset,
-            original,
-            name: name.into(),
-            x: 0.0,
-            y: 0.0,
-            width: width as f64 * scale,
-            height: height as f64 * scale,
-        })
+        let prepared = import::prepare(bytes, name)?;
+        fs::write(self.asset(&prepared.item.original), bytes)?;
+        fs::write(self.asset(&prepared.item.asset), &prepared.preview_png)?;
+        Ok(prepared.item)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
     #[test]
     fn concurrent_instances_cannot_overwrite_the_same_library() {
         let dir = tempfile::tempdir().unwrap();

@@ -106,6 +106,32 @@ impl ImageItem {
     }
 }
 
+/// Lays a batch of new images out in a near-square grid of centred rows,
+/// with the whole block centred on `center` (world coordinates).
+pub fn arrange(items: &mut [ImageItem], center: [f64; 2]) {
+    const GAP: f64 = 24.0;
+    if items.is_empty() {
+        return;
+    }
+    let columns = (items.len() as f64).sqrt().ceil() as usize;
+    let row_height = |row: &[ImageItem]| row.iter().map(|item| item.height).fold(0.0, f64::max);
+    let rows = items.len().div_ceil(columns);
+    let height = items.chunks(columns).map(row_height).sum::<f64>() + GAP * (rows - 1) as f64;
+    let mut y = center[1] - height / 2.0;
+    for row in items.chunks_mut(columns) {
+        let row_width =
+            row.iter().map(|item| item.width).sum::<f64>() + GAP * (row.len() - 1) as f64;
+        let tallest = row_height(row);
+        let mut x = center[0] - row_width / 2.0;
+        for item in row {
+            item.x = x;
+            item.y = y + (tallest - item.height) / 2.0;
+            x += item.width + GAP;
+        }
+        y += tallest + GAP;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Board {
     pub id: Uuid,
@@ -171,12 +197,36 @@ impl Library {
         self.boards.push(board);
     }
 
-    pub fn delete_active(&mut self) {
-        self.boards.retain(|b| b.id != self.active);
+    /// Removes a board. Deleting the active board selects its neighbour,
+    /// keeping the list position stable instead of jumping to the end.
+    pub fn delete(&mut self, id: Uuid) {
+        let Some(index) = self.boards.iter().position(|b| b.id == id) else {
+            return;
+        };
+        self.boards.remove(index);
         if self.boards.is_empty() {
             self.boards.push(Board::new("Untitled board"));
         }
-        self.active = self.boards.last().unwrap().id;
+        if self.active == id {
+            self.active = self.boards[index.min(self.boards.len() - 1)].id;
+        }
+    }
+
+    pub fn delete_active(&mut self) {
+        self.delete(self.active);
+    }
+
+    pub fn from_json(bytes: &[u8]) -> anyhow::Result<Self> {
+        let library: Library = serde_json::from_slice(bytes).map_err(|error| {
+            anyhow::anyhow!("Couldn't read boards.json; it has been left untouched ({error})")
+        })?;
+        library.validate()?;
+        Ok(library)
+    }
+
+    pub fn to_json(&self) -> anyhow::Result<Vec<u8>> {
+        self.validate()?;
+        Ok(serde_json::to_vec_pretty(self)?)
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -269,6 +319,30 @@ mod tests {
         }
     }
     #[test]
+    fn arranged_batches_are_centred_without_overlap() {
+        let mut items: Vec<_> = (0..3).map(|_| item()).collect();
+        arrange(&mut items, [1000.0, -50.0]);
+        let left = items.iter().map(|i| i.x).fold(f64::MAX, f64::min);
+        let right = items.iter().map(|i| i.x + i.width).fold(f64::MIN, f64::max);
+        let top = items.iter().map(|i| i.y).fold(f64::MAX, f64::min);
+        let bottom = items
+            .iter()
+            .map(|i| i.y + i.height)
+            .fold(f64::MIN, f64::max);
+        assert_eq!(
+            [(left + right) / 2.0, (top + bottom) / 2.0],
+            [1000.0, -50.0]
+        );
+        // Three images make two columns, so the block stays close to square.
+        assert_eq!(items[0].y, items[1].y);
+        assert!(items[2].y >= items[0].y + items[0].height);
+        assert!(items[0].x + items[0].width < items[1].x);
+        let mut single = vec![item()];
+        arrange(&mut single, [0.0, 0.0]);
+        assert_eq!([single[0].x, single[0].y], [-200.0, -100.0]);
+    }
+
+    #[test]
     fn zoom_keeps_the_point_under_the_cursor_fixed_even_at_limits() {
         let mut camera = Camera {
             x: -400.0,
@@ -353,5 +427,53 @@ mod tests {
         history.checkpoint(&library);
         library.add_board();
         assert!(!history.redo(&mut library));
+    }
+
+    #[test]
+    fn deleting_a_board_selects_its_neighbour() {
+        let mut library = Library::default();
+        let first = library.active;
+        library.add_board();
+        let second = library.active;
+        library.add_board();
+        let third = library.active;
+        library.active = second;
+        library.delete_active();
+        assert_eq!(library.active, third);
+        library.delete_active();
+        assert_eq!(library.active, first);
+        library.delete_active();
+        assert_eq!(library.boards.len(), 1);
+        library.validate().unwrap();
+    }
+
+    #[test]
+    fn deleting_another_board_keeps_the_active_one() {
+        let mut library = Library::default();
+        let first = library.active;
+        library.add_board();
+        let second = library.active;
+        library.delete(first);
+        assert_eq!((library.active, library.boards.len()), (second, 1));
+        library.delete(Uuid::new_v4());
+        assert_eq!(library.boards.len(), 1);
+    }
+
+    #[test]
+    fn json_roundtrip_validates_untrusted_input() {
+        let library = Library::default();
+        assert_eq!(
+            Library::from_json(&library.to_json().unwrap()).unwrap(),
+            library
+        );
+        assert!(Library::from_json(b"{").is_err());
+        let mut escaping = library.clone();
+        escaping.board_mut().images.push(ImageItem {
+            asset: "../../etc/passwd".into(),
+            ..item()
+        });
+        assert!(escaping.to_json().is_err());
+        let json = serde_json::to_vec(&escaping).unwrap();
+        assert!(Library::from_json(&json).is_err());
     }
 }

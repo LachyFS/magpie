@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Capture the real app with a temporary demo library. Uses the Linux smoke-test
-dependencies and downloads three demo photos from Unsplash. No user data is read.
+"""Capture the native Linux app with a temporary demo library. Uses the Linux
+smoke-test dependencies and downloads three demo photos from Unsplash, or reads
+forest.jpg, lake.jpg, and mountain.jpg from MAGPIE_DEMO_PHOTOS when it is set.
+No user data is read.
 """
 import json
 import os
@@ -48,7 +50,7 @@ def main():
                 for _ in range(100):
                     if process.poll() is not None:
                         raise RuntimeError("Magpie exited before opening its window")
-                    result = subprocess.run([executable("xdotool"), "search", "--name", "^Magpie$"], env=env, text=True, capture_output=True)
+                    result = subprocess.run([executable("xdotool"), "search", "--name", "Magpie$"], env=env, text=True, capture_output=True)
                     if result.stdout.strip():
                         window = int(result.stdout.splitlines()[0])
                         x("windowmap", window, "windowsize", window, 1280, 820, "windowmove", window, 0, 0, "windowfocus", window)
@@ -57,10 +59,14 @@ def main():
                 raise RuntimeError("Magpie window did not appear")
 
             paths = []
+            local = os.environ.get("MAGPIE_DEMO_PHOTOS")
             for name, url in PHOTOS.items():
                 path = work / f"{name}.jpg"
-                with urllib.request.urlopen(url, timeout=30) as response:
-                    path.write_bytes(response.read())
+                if local:
+                    path.write_bytes((Path(local) / f"{name}.jpg").read_bytes())
+                else:
+                    with urllib.request.urlopen(url, timeout=30) as response:
+                        path.write_bytes(response.read())
                 paths.append(path)
             app = start(paths)
             manifest = work / "library/boards.json"
@@ -86,9 +92,13 @@ def main():
             time.sleep(3)
             x("key", "f")
             time.sleep(0.8)
-            x("mousemove", 20, 400)
+            # Open the second board's actions menu from its row.
+            x("mousemove", 85, 111)
+            x("mousemove", 222, 111, "click", 1)
+            time.sleep(0.4)
             ImageGrab.grab(xdisplay=env["DISPLAY"]).save(output / "boards.png", optimize=True)
-            x("mousemove", 776, 773, "click", 1)
+            x("key", "Escape")
+            x("mousemove", 795, 785, "click", 1)
             x("mousemove", 20, 400)
             time.sleep(0.4)
             ImageGrab.grab(xdisplay=env["DISPLAY"]).save(output / "zoom.png", optimize=True)

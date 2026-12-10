@@ -1,15 +1,19 @@
-use crate::input::TextInput;
+use crate::{
+    input::TextInput,
+    store::Store,
+    theme::{
+        self, ACCENT, FAINT, MUTED, TEXT, Tooltip, glass, icon, icon_button, icon_button_colored,
+        keys, veil,
+    },
+};
 use gpui::{prelude::*, *};
+use magpie::model::{Camera, History, ImageItem, Library};
 use magpie::navigation::{CameraTransition, format_zoom, grid_spacing, parse_zoom, step_zoom};
-use magpie::{
-    model::{Camera, History, ImageItem, Library},
-    storage::Storage,
-};
-use std::{
-    collections::HashSet,
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
+use uuid::Uuid;
+use web_time::Instant;
+
+mod chrome;
 
 fn coord(value: Pixels) -> f64 {
     f32::from(value) as f64
@@ -17,15 +21,20 @@ fn coord(value: Pixels) -> f64 {
 fn pixels(value: f64) -> Pixels {
     px(value as f32)
 }
-use uuid::Uuid;
 
-const BG: u32 = 0x17191b;
-const PANEL: u32 = 0x222426;
-const BORDER: u32 = 0x343739;
-const TEXT: u32 = 0xe9e9e3;
-const MUTED: u32 = 0x909593;
-const ACCENT: u32 = 0xc6d5b5;
-const SIDEBAR_WIDTH: f64 = 240.0;
+/// Floating chrome keeps this distance from the window edge.
+const INSET: f64 = 10.0;
+const SIDEBAR_WIDTH: f64 = 236.0;
+/// Canvas space covered by the open sidebar, including its margin.
+const SIDEBAR_SPACE: f64 = INSET + SIDEBAR_WIDTH;
+const BAR_HEIGHT: f64 = 38.0;
+const SIDEBAR_SECONDS: f64 = 0.24;
+const CAMERA_SECONDS: f64 = 0.16;
+
+pub const TRAFFIC_LIGHT_X: f32 = 24.0;
+pub const TRAFFIC_LIGHT_Y: f32 = 25.0;
+/// macOS draws its window buttons over the canvas; chrome starts after them.
+const TRAFFIC_LIGHT_SPACE: f64 = if cfg!(target_os = "macos") { 76.0 } else { 0.0 };
 
 enum Gesture {
     Pan {
@@ -47,8 +56,27 @@ enum Gesture {
     },
 }
 
+/// A board's actions menu, opened from its "⋯" button or by right-clicking it.
+struct BoardMenu {
+    board: Uuid,
+    /// Where a right-click opened it; `None` anchors it to the "⋯" button.
+    position: Option<Point<Pixels>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RenamePlace {
+    Sidebar,
+    Header,
+}
+
+struct Toast {
+    id: usize,
+    message: SharedString,
+    undo: bool,
+}
+
 pub struct Magpie {
-    storage: Storage,
+    store: Store,
     library: Library,
     history: History,
     selected: HashSet<Uuid>,
@@ -57,45 +85,66 @@ pub struct Magpie {
     before_gesture: Option<Library>,
     space: bool,
     hand: bool,
-    boards_open: bool,
+    sidebar_open: bool,
+    sidebar_motion: Option<Instant>,
     help_open: bool,
     rename: Option<Entity<TextInput>>,
+    rename_place: RenamePlace,
+    board_menu: Option<BoardMenu>,
     zoom_input: Option<Entity<TextInput>>,
     zoom_error: bool,
     motion: Option<(Instant, CameraTransition)>,
-    #[cfg(target_os = "macos")]
-    _pinch_monitor: Option<crate::macos_gestures::MagnifyMonitor>,
     importing: bool,
     save_task: Option<Task<()>>,
-    saving: bool,
-    message: Option<String>,
-    message_task: Option<Task<()>>,
+    toast: Option<Toast>,
+    toast_task: Option<Task<()>>,
+    toasts: usize,
+    drop_hover: bool,
+    /// The browser library is open in a newer tab; this one is read-only.
+    elsewhere: bool,
     viewport: [f64; 2],
+    #[cfg(target_family = "wasm")]
+    _web_events: Task<()>,
 }
 
 impl Magpie {
     pub fn new(
-        storage: Storage,
+        store: Store,
         library: Library,
+        elsewhere: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        focus.focus(window);
+        focus.focus(window, cx);
         cx.on_app_quit(|this, _| {
-            if let Err(error) = this.storage.save(&this.library) {
-                eprintln!("Couldn't save boards: {error:#}");
+            if let Err(error) = this.store.save(&this.library) {
+                log::error!("Couldn't save boards: {error:#}");
             }
             async {}
         })
         .detach();
+        // Browser tabs don't quit the app: they close, often inside the save debounce.
+        #[cfg(target_family = "wasm")]
+        {
+            let view = cx.weak_entity();
+            let mut app = cx.to_async();
+            crate::web::on_page_hide(move || {
+                let _ = view.update(&mut app, |this, cx| {
+                    if this.save_task.take().is_some() {
+                        this.write_library(cx);
+                    }
+                });
+            });
+        }
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             view.update(cx, |this, cx| this.prepare_close(cx))
                 .unwrap_or(true)
         });
+        window.set_window_title(&format!("{} — Magpie", library.board().name));
         Self {
-            storage,
+            store,
             library,
             history: History::default(),
             selected: HashSet::new(),
@@ -104,21 +153,63 @@ impl Magpie {
             before_gesture: None,
             space: false,
             hand: false,
-            boards_open: true,
+            sidebar_open: true,
+            sidebar_motion: None,
             help_open: false,
             rename: None,
+            rename_place: RenamePlace::Header,
+            board_menu: None,
             zoom_input: None,
             zoom_error: false,
             motion: None,
-            #[cfg(target_os = "macos")]
-            _pinch_monitor: crate::macos_gestures::MagnifyMonitor::install(window, cx),
             importing: false,
             save_task: None,
-            saving: false,
-            message: None,
-            message_task: None,
+            toast: None,
+            toast_task: None,
+            toasts: 0,
+            drop_hover: false,
+            elsewhere,
             viewport: [1280.0, 820.0],
+            #[cfg(target_family = "wasm")]
+            _web_events: Self::listen_to_browser(cx),
         }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn listen_to_browser(cx: &mut Context<Self>) -> Task<()> {
+        use crate::web::{Origin, WebEvent};
+        use futures::StreamExt;
+        let mut events = crate::web::events();
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let alive = this.update(cx, |this, cx| match event {
+                    WebEvent::Files { files, origin } => {
+                        if origin == Origin::Paste
+                            && (this.rename.is_some() || this.zoom_input.is_some())
+                        {
+                            return;
+                        }
+                        let position = match origin {
+                            Origin::Drop(point) => point,
+                            Origin::Paste | Origin::Picker => this.import_anchor(),
+                        };
+                        this.import_files(files, position, cx);
+                    }
+                    WebEvent::DragHover(hover) => {
+                        this.drop_hover = hover;
+                        cx.notify();
+                    }
+                    WebEvent::SaveFailed(message) => this.toast(message, cx),
+                    WebEvent::Replaced => {
+                        this.elsewhere = true;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
     }
 
     fn prepare_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -126,7 +217,7 @@ impl Magpie {
             self.toast("Finishing your import. Close again in a moment.", cx);
             return false;
         }
-        match self.storage.save(&self.library) {
+        match self.store.save(&self.library) {
             Ok(()) => true,
             Err(error) => {
                 self.toast(format!("Couldn't save your boards: {error}"), cx);
@@ -135,68 +226,165 @@ impl Magpie {
         }
     }
 
-    fn toast(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
-        self.message = Some(message.into());
-        self.message_task = Some(cx.spawn(async |this, cx| {
+    pub fn toast(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.show_toast(message, false, cx);
+    }
+
+    fn show_toast(&mut self, message: impl Into<SharedString>, undo: bool, cx: &mut Context<Self>) {
+        self.toasts += 1;
+        self.toast = Some(Toast {
+            id: self.toasts,
+            message: message.into(),
+            undo,
+        });
+        let id = self.toasts;
+        self.toast_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             let _ = this.update(cx, |this, cx| {
-                this.message = None;
-                cx.notify();
+                if this.toast.as_ref().is_some_and(|toast| toast.id == id) {
+                    this.toast = None;
+                    cx.notify();
+                }
             });
         }));
         cx.notify();
     }
 
+    /// Saves an edit. A browser tab can close without warning, and a write
+    /// that starts while the page unloads may never land, so there an edit is
+    /// written at once. The desktop app saves after a pause and when it quits.
     fn save(&mut self, cx: &mut Context<Self>) {
-        self.saving = true;
+        if cfg!(target_family = "wasm") {
+            self.save_task = None;
+            self.write_library(cx);
+            cx.notify();
+        } else {
+            self.save_later(cx);
+        }
+    }
+
+    /// Saves after a short pause, so pans and zooms don't write every frame.
+    fn save_later(&mut self, cx: &mut Context<Self>) {
         self.save_task = Some(cx.spawn(async |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let result = this.storage.save(&this.library);
-                this.saving = false;
-                if let Err(error) = result {
-                    this.toast(format!("Couldn't save: {error}"), cx);
-                }
-                cx.notify();
+                this.save_task = None;
+                this.write_library(cx);
             });
         }));
         cx.notify();
+    }
+
+    fn write_library(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.save(&self.library) {
+            self.toast(format!("Couldn't save: {error}"), cx);
+        }
     }
 
     fn checkpoint(&mut self) {
         self.history.checkpoint(&self.library);
     }
 
-    fn new_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn board_changed(&mut self, window: &mut Window) {
+        window.set_window_title(&format!("{} — Magpie", self.library.board().name));
+    }
+
+    fn reset_transient(&mut self, cx: &mut Context<Self>) {
         self.finish_gesture(cx);
         self.motion = None;
         self.zoom_input = None;
+        self.rename = None;
+        self.board_menu = None;
+        self.help_open = false;
+        self.selected.clear();
+    }
+
+    fn new_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_transient(cx);
         self.checkpoint();
         self.library.add_board();
-        self.selected.clear();
-        self.rename = None;
-        self.focus.focus(window);
+        self.board_changed(window);
+        self.focus.focus(window, cx);
         self.save(cx);
     }
 
     fn switch_board(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        self.finish_gesture(cx);
-        self.motion = None;
-        self.zoom_input = None;
+        if id == self.library.active {
+            return;
+        }
+        self.reset_transient(cx);
         self.library.active = id;
-        self.selected.clear();
-        self.focus.focus(window);
+        self.board_changed(window);
+        self.focus.focus(window, cx);
         self.save(cx);
     }
 
-    fn rename_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_board(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .library
+            .boards
+            .iter()
+            .find(|board| board.id == id)
+            .map(|board| board.name.clone())
+        else {
+            return;
+        };
+        self.reset_transient(cx);
+        self.checkpoint();
+        self.library.delete(id);
+        self.board_changed(window);
+        self.focus.focus(window, cx);
+        self.save(cx);
+        self.show_toast(format!("Deleted “{name}”"), true, cx);
+    }
+
+    /// Starts renaming `board` where the request came from: in its sidebar row
+    /// or in the canvas title.
+    fn rename_board(
+        &mut self,
+        board: Uuid,
+        place: RenamePlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_board(board, window, cx);
         self.zoom_input = None;
+        self.help_open = false;
+        self.board_menu = None;
         let name = self.library.board().name.clone();
-        let input = cx.new(|cx| TextInput::new(name, cx));
-        input.focus_handle(cx).focus(window);
+        let input = cx.new(|cx| TextInput::new(name, "Board name", cx));
+        input.focus_handle(cx).focus(window, cx);
         self.rename = Some(input);
+        self.rename_place = if place == RenamePlace::Sidebar && !self.sidebar_open {
+            RenamePlace::Header
+        } else {
+            place
+        };
+        cx.notify();
+    }
+
+    fn toggle_board_menu(
+        &mut self,
+        board: Uuid,
+        position: Option<Point<Pixels>>,
+        cx: &mut Context<Self>,
+    ) {
+        let reopen = position.is_some();
+        if self
+            .board_menu
+            .as_ref()
+            .is_some_and(|menu| menu.board == board)
+            && !reopen
+        {
+            self.board_menu = None;
+        } else {
+            if self.rename.is_some() {
+                self.rename = None;
+            }
+            self.board_menu = Some(BoardMenu { board, position });
+        }
         cx.notify();
     }
 
@@ -207,40 +395,76 @@ impl Magpie {
                 .content
                 .trim()
                 .chars()
+                .filter(|c| !c.is_control())
                 .take(100)
                 .collect::<String>();
             if !name.is_empty() && name != self.library.board().name {
                 self.checkpoint();
                 self.library.board_mut().name = name;
+                self.board_changed(window);
                 self.save(cx);
             }
         }
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
+    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rename = None;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn undo(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_transient(cx);
+        let changed = if redo {
+            self.history.redo(&mut self.library)
+        } else {
+            self.history.undo(&mut self.library)
+        };
+        if changed {
+            self.toast = None;
+            self.board_changed(window);
+            self.save(cx);
+        }
+        cx.notify();
+    }
+
+    /// Where pasted or picked images land: the middle of the visible canvas.
+    fn import_anchor(&self) -> [f64; 2] {
+        self.center()
+    }
+
     fn choose_images(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("Add to board".into()),
-        });
-        cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(paths))) => {
-                let _ = this.update(cx, |this, cx| {
-                    let center = [this.center()[0] - 180.0, this.center()[1] - 130.0];
-                    this.import_paths(paths, center, cx);
-                });
-            }
-            Ok(Err(error)) => {
-                let _ = this.update(cx, |this, cx| {
-                    this.toast(format!("Couldn't open the file picker: {error}"), cx)
-                });
-            }
-            _ => {}
-        })
-        .detach();
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = cx;
+            crate::web::choose_files();
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let receiver = cx.prompt_for_paths(PathPromptOptions {
+                files: true,
+                directories: false,
+                multiple: true,
+                prompt: Some("Add to board".into()),
+            });
+            cx.spawn(async move |this, cx| match receiver.await {
+                Ok(Ok(Some(paths))) => {
+                    let _ = this.update(cx, |this, cx| {
+                        let anchor = this.import_anchor();
+                        this.import_paths(paths, anchor, cx);
+                    });
+                }
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.toast(format!("Couldn't open the file picker: {error}"), cx)
+                    });
+                }
+                _ => {}
+            })
+            .detach();
+        }
     }
 
     pub fn import_paths(
@@ -249,31 +473,89 @@ impl Magpie {
         position: [f64; 2],
         cx: &mut Context<Self>,
     ) {
-        if self.importing {
-            self.toast("Adding images… one moment", cx);
-            return;
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (paths, position);
+            self.toast("Drop or paste images into the browser window", cx);
         }
-        if paths.is_empty() {
-            return;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let store = self.store.clone();
+            self.run_import(position, cx, move || {
+                let mut images = vec![];
+                let mut errors = vec![];
+                for path in paths {
+                    match store.import_path(&path) {
+                        Ok(image) => images.push(image),
+                        Err(error) => errors.push(format!(
+                            "{}: {error}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        )),
+                    }
+                }
+                (images, errors)
+            });
         }
-        self.importing = true;
-        let storage = self.storage.clone();
-        let board = self.library.active;
-        let world = self.library.board().camera.world(position);
-        let task = cx.background_executor().spawn(async move {
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn import_files(
+        &mut self,
+        files: Vec<(String, Result<Vec<u8>, String>)>,
+        position: [f64; 2],
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.clone();
+        self.run_import(position, cx, move || {
             let mut images = vec![];
             let mut errors = vec![];
-            for path in paths {
-                match storage.import_path(&path) {
+            for (name, bytes) in files {
+                match bytes
+                    .map_err(anyhow::Error::msg)
+                    .and_then(|bytes| store.import_bytes(&bytes, &name))
+                {
                     Ok(image) => images.push(image),
-                    Err(error) => errors.push(format!(
-                        "{}: {error}",
-                        path.file_name().unwrap_or_default().to_string_lossy()
-                    )),
+                    Err(error) => errors.push(format!("{name}: {error}")),
                 }
             }
             (images, errors)
         });
+    }
+
+    fn import_bytes(&mut self, images: Vec<Vec<u8>>, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let anchor = self.import_anchor();
+        self.run_import(anchor, cx, move || {
+            let mut result = vec![];
+            let mut errors = vec![];
+            for bytes in images {
+                match store.import_bytes(&bytes, "Pasted image") {
+                    Ok(image) => result.push(image),
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            (result, errors)
+        });
+    }
+
+    /// Imports run off the UI thread, then land where they were dropped.
+    fn run_import(
+        &mut self,
+        position: [f64; 2],
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> (Vec<ImageItem>, Vec<String>) + Send + 'static,
+    ) {
+        if self.elsewhere {
+            return;
+        }
+        if self.importing {
+            self.toast("Adding images… one moment", cx);
+            return;
+        }
+        self.importing = true;
+        let board = self.library.active;
+        let world = self.library.board().camera.world(position);
+        let task = cx.background_executor().spawn(async move { work() });
         cx.spawn(async move |this, cx| {
             let (images, errors) = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -296,48 +578,48 @@ impl Magpie {
         let count = images.len();
         if count > 0 && self.library.boards.iter().any(|b| b.id == board) {
             self.checkpoint();
-            let target = self
-                .library
-                .boards
-                .iter_mut()
-                .find(|b| b.id == board)
-                .unwrap();
-            let mut x = position[0];
-            let mut y = position[1];
-            let mut row_height: f64 = 0.0;
-            if self.library.active == board {
-                self.selected.clear();
+            let active = self.library.active == board;
+            let mut images = images;
+            magpie::model::arrange(&mut images, position);
+            // Frame the new images if any of them would land under the chrome
+            // or off-screen.
+            let margin = 24.0;
+            let (left, top) = (self.canvas_left() + margin, BAR_HEIGHT + INSET + margin);
+            let (right, bottom) = (self.viewport[0] - margin, self.viewport[1] - 64.0 - margin);
+            let Some(target) = self.library.boards.iter_mut().find(|b| b.id == board) else {
+                return;
+            };
+            let camera = target.camera;
+            let visible = images.iter().all(|item| {
+                let [x0, y0] = camera.screen([item.x, item.y]);
+                let [x1, y1] = camera.screen([item.x + item.width, item.y + item.height]);
+                x0 >= left && y0 >= top && x1 <= right && y1 <= bottom
+            });
+            if active {
+                self.selected = images.iter().map(|item| item.id).collect();
             }
-            for (index, mut item) in images.into_iter().enumerate() {
-                if index > 0 && index % 3 == 0 {
-                    x = position[0];
-                    y += row_height + 24.0;
-                    row_height = 0.0;
-                }
-                item.x = x;
-                item.y = y;
-                x += item.width + 24.0;
-                row_height = row_height.max(item.height);
-                if self.library.active == board {
-                    self.selected.insert(item.id);
-                }
-                target.images.push(item);
+            target.images.extend(images);
+            if active && !visible {
+                self.fit(true, cx);
             }
             self.save(cx);
         }
+        let noun = |n: usize| if n == 1 { "image" } else { "images" };
         if let Some(error) = errors.first() {
             self.toast(
-                format!("{count} added · {} skipped. {error}", errors.len()),
+                if count == 0 {
+                    error.clone()
+                } else {
+                    format!(
+                        "{count} {} added · {} skipped. {error}",
+                        noun(count),
+                        errors.len()
+                    )
+                },
                 cx,
             );
         } else if count > 0 {
-            self.toast(
-                format!(
-                    "{count} {} added",
-                    if count == 1 { "image" } else { "images" }
-                ),
-                cx,
-            );
+            self.toast(format!("{count} {} added", noun(count)), cx);
         }
         cx.notify();
     }
@@ -347,6 +629,7 @@ impl Magpie {
             return;
         }
         let Some(clipboard) = cx.read_from_clipboard() else {
+            self.toast("Copy an image, then paste it here", cx);
             return;
         };
         let images = clipboard
@@ -360,39 +643,14 @@ impl Magpie {
             self.toast("Copy an image, then paste it here", cx);
             return;
         }
-        self.importing = true;
-        let board = self.library.active;
-        let world = self
-            .library
-            .board()
-            .camera
-            .world([self.center()[0] - 180.0, self.center()[1] - 130.0]);
-        let storage = self.storage.clone();
-        let task = cx.background_executor().spawn(async move {
-            let mut result = vec![];
-            let mut errors = vec![];
-            for bytes in images {
-                match storage.import_bytes(&bytes, "Pasted image") {
-                    Ok(image) => result.push(image),
-                    Err(e) => errors.push(e.to_string()),
-                }
-            }
-            (result, errors)
-        });
-        cx.spawn(async move |this, cx| {
-            let (images, errors) = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_import(board, world, images, errors, cx)
-            });
-        })
-        .detach();
-        cx.notify();
+        self.import_bytes(images, cx);
     }
 
     fn delete_selection(&mut self, cx: &mut Context<Self>) {
         if self.selected.is_empty() {
             return;
         }
+        let count = self.selected.len();
         self.checkpoint();
         self.library
             .board_mut()
@@ -400,6 +658,14 @@ impl Magpie {
             .retain(|item| !self.selected.contains(&item.id));
         self.selected.clear();
         self.save(cx);
+        self.show_toast(
+            format!(
+                "{count} {} removed",
+                if count == 1 { "image" } else { "images" }
+            ),
+            true,
+            cx,
+        );
     }
 
     fn duplicate(&mut self, cx: &mut Context<Self>) {
@@ -426,8 +692,28 @@ impl Magpie {
         self.save(cx);
     }
 
+    /// Sidebar openness in [0, 1], eased while it slides.
+    fn sidebar_progress(&self) -> f64 {
+        let target = if self.sidebar_open { 1.0 } else { 0.0 };
+        let Some(started) = self.sidebar_motion else {
+            return target;
+        };
+        let t = (started.elapsed().as_secs_f64() / SIDEBAR_SECONDS).min(1.0);
+        let eased = 1.0 - (1.0 - t).powi(4);
+        if self.sidebar_open {
+            eased
+        } else {
+            1.0 - eased
+        }
+    }
+
+    /// Left edge of the visible canvas for layout and fitting, ignoring animation.
     fn canvas_left(&self) -> f64 {
-        if self.boards_open { SIDEBAR_WIDTH } else { 0.0 }
+        if self.sidebar_open {
+            SIDEBAR_SPACE
+        } else {
+            0.0
+        }
     }
 
     fn center(&self) -> [f64; 2] {
@@ -439,10 +725,10 @@ impl Magpie {
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.finish_gesture(cx);
-        self.motion = None;
         self.zoom_input = None;
-        self.boards_open = !self.boards_open;
-        self.focus.focus(window);
+        self.sidebar_open = !self.sidebar_open;
+        self.sidebar_motion = Some(Instant::now());
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -462,16 +748,23 @@ impl Magpie {
                 anchor,
             },
         ));
-        self.save(cx);
+        self.save_later(cx);
     }
 
     fn animate_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((started, transition)) = self.motion {
-            let progress = started.elapsed().as_secs_f64() / 0.16;
+            let progress = started.elapsed().as_secs_f64() / CAMERA_SECONDS;
             self.library.board_mut().camera = transition.sample(progress);
             if progress >= 1.0 {
                 self.motion = None;
-                self.save(cx);
+                self.save_later(cx);
+            } else {
+                window.request_animation_frame();
+            }
+        }
+        if let Some(started) = self.sidebar_motion {
+            if started.elapsed().as_secs_f64() >= SIDEBAR_SECONDS {
+                self.sidebar_motion = None;
             } else {
                 window.request_animation_frame();
             }
@@ -514,7 +807,7 @@ impl Magpie {
         } else {
             self.motion = None;
             self.library.board_mut().camera = camera;
-            self.save(cx);
+            self.save_later(cx);
         }
     }
 
@@ -530,7 +823,7 @@ impl Magpie {
     fn close_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.zoom_input = None;
         self.zoom_error = false;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -539,11 +832,12 @@ impl Magpie {
             self.close_zoom(window, cx);
         } else {
             let value = format_zoom(self.target_zoom());
-            let input = cx.new(|cx| TextInput::with_placeholder(value, "Zoom percentage", cx));
-            input.focus_handle(cx).focus(window);
+            let input = cx.new(|cx| TextInput::new(value, "Zoom percentage", cx));
+            input.focus_handle(cx).focus(window, cx);
             self.zoom_input = Some(input);
             self.zoom_error = false;
             self.help_open = false;
+            self.rename = None;
             cx.notify();
         }
     }
@@ -562,34 +856,26 @@ impl Magpie {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn pinch(
-        &mut self,
-        anchor: [f64; 2],
-        magnification: f64,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if self.rename.is_some()
-            || self.zoom_input.is_some()
-            || self.gesture.is_some()
-            || anchor[0] < self.canvas_left()
-            || self.help_open
-            || anchor[1] < 80.0
-            || anchor[1] > self.viewport[1] - 80.0
-        {
-            return false;
+    fn pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let anchor = [coord(event.position.x), coord(event.position.y)];
+        if self.rename.is_some() || self.zoom_input.is_some() || self.gesture.is_some() {
+            return;
         }
-        let factor = 1.0 + magnification;
+        let factor = 1.0 + event.delta as f64;
         if !factor.is_finite() || factor <= 0.0 {
-            return false;
+            return;
         }
         self.zoom_at(anchor, self.library.board().camera.zoom * factor, false, cx);
-        true
+        cx.stop_propagation();
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
+        if self.rename.is_some() {
+            self.finish_rename(window, cx);
+        }
         self.zoom_input = None;
+        self.board_menu = None;
         self.motion = None;
         self.help_open = false;
         let p = [coord(event.position.x), coord(event.position.y)];
@@ -707,17 +993,25 @@ impl Magpie {
                 }
             }
         }
+        // A click that moved nothing has nothing to save.
+        let changed = match &self.gesture {
+            Some(Gesture::Pan { camera, .. }) => *camera != self.library.board().camera,
+            _ => self
+                .before_gesture
+                .as_ref()
+                .is_some_and(|before| *before != self.library),
+        };
         if let Some(before) = self.before_gesture.take()
             && before != self.library
         {
             self.history.checkpoint(&before);
         }
-        if self.gesture.take().is_some() {
+        if self.gesture.take().is_some() && changed {
             self.save(cx);
         }
     }
 
-    fn scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.rename.is_some() || self.zoom_input.is_some() || self.gesture.is_some() {
             return;
         }
@@ -754,7 +1048,7 @@ impl Magpie {
                 camera.x += coord(delta.x);
                 camera.y += coord(delta.y);
             }
-            self.save(cx);
+            self.save_later(cx);
         }
         cx.stop_propagation();
     }
@@ -773,14 +1067,13 @@ impl Magpie {
         if self.rename.is_some() {
             match key {
                 "enter" => self.finish_rename(window, cx),
-                "escape" => {
-                    self.rename = None;
-                    self.focus.focus(window);
-                    cx.notify();
-                }
+                "escape" => self.cancel_rename(window, cx),
                 _ => return,
             }
             cx.stop_propagation();
+            return;
+        }
+        if self.elsewhere {
             return;
         }
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -792,6 +1085,9 @@ impl Magpie {
                 "b" => self.toggle_sidebar(window, cx),
                 "n" => self.new_board(window, cx),
                 "o" | "i" => self.choose_images(cx),
+                // Browsers only reveal clipboard images inside their own paste
+                // event, which fires when this keystroke is left alone.
+                "v" if cfg!(target_family = "wasm") => return,
                 "v" => self.paste(cx),
                 "a" => {
                     self.selected = self.library.board().images.iter().map(|i| i.id).collect();
@@ -799,18 +1095,11 @@ impl Magpie {
                 }
                 "d" => self.duplicate(cx),
                 "z" | "y" => {
-                    self.finish_gesture(cx);
-                    self.motion = None;
-                    if event.keystroke.modifiers.shift || key == "y" {
-                        self.history.redo(&mut self.library);
-                    } else {
-                        self.history.undo(&mut self.library);
-                    }
-                    self.selected.clear();
-                    self.save(cx);
+                    let redo = event.keystroke.modifiers.shift || key == "y";
+                    self.undo(redo, window, cx);
                 }
                 "s" => self.save(cx),
-                "q" => {
+                "q" if cfg!(not(target_family = "wasm")) => {
                     if self.prepare_close(cx) {
                         cx.quit();
                     }
@@ -837,8 +1126,9 @@ impl Magpie {
                 "=" | "+" => self.zoom_step(true, cx),
                 "-" | "_" => self.zoom_step(false, cx),
                 "backspace" | "delete" => self.delete_selection(cx),
-                "f2" => self.rename_board(window, cx),
+                "f2" => self.rename_board(self.library.active, RenamePlace::Sidebar, window, cx),
                 "escape" => {
+                    self.board_menu = None;
                     self.motion = None;
                     if let Some(before) = self.before_gesture.take() {
                         self.library = before;
@@ -851,638 +1141,13 @@ impl Magpie {
                 }
                 "?" | "/" => {
                     self.help_open = !self.help_open;
+                    self.zoom_input = None;
                     cx.notify();
                 }
                 _ => return,
             }
         }
         cx.stop_propagation();
-    }
-
-    fn button(id: &'static str, label: impl Into<SharedString>) -> Stateful<Div> {
-        div()
-            .id(id)
-            .h(pixels(34.0))
-            .px(pixels(12.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(pixels(7.0))
-            .text_size(pixels(12.0))
-            .text_color(rgb(TEXT))
-            .cursor_pointer()
-            .hover(move |s| {
-                s.bg(rgb(if id == "save-name" {
-                    0xd5e2c8
-                } else {
-                    0x323537
-                }))
-            })
-            .child(label.into())
-    }
-
-    fn panel() -> Div {
-        div()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .rounded(pixels(12.0))
-            .shadow_lg()
-    }
-
-    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .top(pixels(22.0))
-            .left(pixels(self.canvas_left() + 24.0))
-            .right(pixels(24.0))
-            .h(pixels(36.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(pixels(12.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(!self.boards_open, |header| {
-                        header.child(
-                            Self::button("show-sidebar", "☰")
-                                .w(pixels(32.0))
-                                .px_0()
-                                .text_color(rgb(MUTED))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_sidebar(window, cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        div()
-                            .max_w(pixels(320.0))
-                            .text_ellipsis()
-                            .text_size(pixels(13.0))
-                            .text_color(rgb(MUTED))
-                            .child(self.library.board().name.clone()),
-                    ),
-            )
-            .when(self.saving || self.importing, |header| {
-                header.child(Self::saving_spinner())
-            })
-    }
-
-    fn saving_spinner() -> impl IntoElement {
-        div().size(pixels(16.0)).flex_shrink_0().with_animation(
-            "saving-spinner",
-            Animation::new(Duration::from_millis(900)).repeat(),
-            |spinner, progress| {
-                spinner.child(
-                    canvas(
-                        move |_, _, _| progress,
-                        |bounds, progress, window, _| {
-                            let center = bounds.center();
-                            let angle = progress * std::f32::consts::TAU;
-                            let mut path = PathBuilder::stroke(px(1.5));
-                            for step in 0..=32 {
-                                let theta =
-                                    angle + step as f32 / 32.0 * std::f32::consts::TAU * 0.75;
-                                let point = point(
-                                    center.x + px(theta.cos() * 6.0),
-                                    center.y + px(theta.sin() * 6.0),
-                                );
-                                if step == 0 {
-                                    path.move_to(point);
-                                } else {
-                                    path.line_to(point);
-                                }
-                            }
-                            if let Ok(path) = path.build() {
-                                window.paint_path(path, rgb(MUTED));
-                            }
-                        },
-                    )
-                    .size_full(),
-                )
-            },
-        )
-    }
-
-    fn board_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("board-sidebar")
-            .absolute()
-            .left_0()
-            .top_0()
-            .bottom_0()
-            .w(pixels(SIDEBAR_WIDTH))
-            .bg(rgb(0x1d1f21))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .flex()
-            .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .h(pixels(80.0))
-                    .flex_shrink_0()
-                    .px(pixels(20.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(pixels(24.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("magpie"),
-                    )
-                    .child(
-                        Self::button("hide-sidebar", "‹")
-                            .w(pixels(28.0))
-                            .px_0()
-                            .text_size(pixels(22.0))
-                            .text_color(rgb(MUTED))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)),
-                            ),
-                    ),
-            )
-            .child(
-                div().px(pixels(16.0)).pb(pixels(24.0)).child(
-                    Self::button("new-board", "+  New board")
-                        .w_full()
-                        .justify_start()
-                        .bg(rgb(0x292d29))
-                        .text_color(rgb(ACCENT))
-                        .on_click(cx.listener(|this, _, window, cx| this.new_board(window, cx))),
-                ),
-            )
-            .child(
-                div()
-                    .px(pixels(24.0))
-                    .pb(pixels(10.0))
-                    .text_size(pixels(10.0))
-                    .text_color(rgb(MUTED))
-                    .child("BOARDS"),
-            )
-            .child(
-                div()
-                    .id("board-list")
-                    .flex_1()
-                    .min_h_0()
-                    .px(pixels(12.0))
-                    .overflow_y_scroll()
-                    .children(self.library.boards.iter().map(|board| {
-                        let id = board.id;
-                        let active = id == self.library.active;
-                        div()
-                            .id(SharedString::from(id.to_string()))
-                            .h(pixels(42.0))
-                            .mb(pixels(4.0))
-                            .px(pixels(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(pixels(10.0))
-                            .rounded(pixels(7.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(0x2b2e2c)))
-                            .when(active, |s| s.bg(rgb(0x30372d)).text_color(rgb(ACCENT)))
-                            .child(
-                                div()
-                                    .size(pixels(7.0))
-                                    .rounded(pixels(2.0))
-                                    .flex_shrink_0()
-                                    .border_1()
-                                    .border_color(rgb(if active { ACCENT } else { MUTED }))
-                                    .when(active, |s| s.bg(rgb(ACCENT))),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_ellipsis()
-                                    .text_size(pixels(12.0))
-                                    .child(board.name.clone()),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.switch_board(id, window, cx)
-                            }))
-                    })),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .p(pixels(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(pixels(2.0))
-                    .child(
-                        Self::button("rename", "Rename board")
-                            .justify_start()
-                            .text_color(rgb(MUTED))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.rename_board(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Self::button("delete-board", "Delete board")
-                            .justify_start()
-                            .text_color(rgb(0xbc9691))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.checkpoint();
-                                this.motion = None;
-                                this.library.delete_active();
-                                this.selected.clear();
-                                this.save(cx);
-                                this.toast("Board deleted · Ctrl/Cmd+Z to undo", cx);
-                            })),
-                    ),
-            )
-    }
-
-    fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .bottom(pixels(24.0))
-            .left(pixels(self.canvas_left()))
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                Self::panel()
-                    .id("toolbar")
-                    .flex()
-                    .items_center()
-                    .p(pixels(5.0))
-                    .gap(pixels(3.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        Self::button("select-tool", "↖")
-                            .text_size(pixels(18.0))
-                            .when(!self.hand, |s| s.bg(rgb(0x363b32)).text_color(rgb(ACCENT)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.hand = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Self::button("pan-tool", "Pan")
-                            .when(self.hand, |s| s.bg(rgb(0x363b32)).text_color(rgb(ACCENT)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.hand = true;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .w(pixels(1.0))
-                            .h(pixels(20.0))
-                            .mx(pixels(4.0))
-                            .bg(rgb(BORDER)),
-                    )
-                    .child(
-                        Self::button("zoom-out", "−")
-                            .text_size(pixels(18.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.zoom_step(false, cx);
-                                this.close_zoom(window, cx);
-                            })),
-                    )
-                    .child(
-                        Self::button(
-                            "zoom-menu",
-                            format!("{}  ⌄", format_zoom(self.library.board().camera.zoom)),
-                        )
-                        .min_w(pixels(82.0))
-                        .px(pixels(8.0))
-                        .when(self.zoom_input.is_some(), |s| {
-                            s.bg(rgb(0x363b32)).text_color(rgb(ACCENT))
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_zoom(window, cx))),
-                    )
-                    .child(
-                        Self::button("zoom-in", "+")
-                            .text_size(pixels(18.0))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.zoom_step(true, cx);
-                                this.close_zoom(window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .w(pixels(1.0))
-                            .h(pixels(20.0))
-                            .mx(pixels(4.0))
-                            .bg(rgb(BORDER)),
-                    )
-                    .child(Self::button("fit", "Fit").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.fit(false, cx);
-                            this.close_zoom(window, cx);
-                        },
-                    ))),
-            )
-    }
-
-    fn zoom_menu(&self, input: Entity<TextInput>, cx: &mut Context<Self>) -> impl IntoElement {
-        let row = |id, label, shortcut: &'static str| {
-            Self::button(id, label).w_full().justify_between().child(
-                div()
-                    .text_size(pixels(11.0))
-                    .text_color(rgb(MUTED))
-                    .child(shortcut),
-            )
-        };
-        div()
-            .absolute()
-            .bottom(pixels(80.0))
-            .left(pixels(self.canvas_left()))
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                Self::panel()
-                    .w(pixels(286.0))
-                    .p(pixels(8.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .px(pixels(8.0))
-                            .pt(pixels(6.0))
-                            .pb(pixels(10.0))
-                            .child(
-                                div()
-                                    .text_size(pixels(11.0))
-                                    .text_color(rgb(MUTED))
-                                    .mb(pixels(8.0))
-                                    .child("Zoom to"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(pixels(6.0))
-                                    .child(div().flex_1().min_w_0().child(input))
-                                    .child(
-                                        Self::button("apply-zoom", "↵")
-                                            .bg(rgb(0x363b32))
-                                            .text_color(rgb(ACCENT))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.apply_zoom(window, cx)
-                                            })),
-                                    ),
-                            )
-                            .when(self.zoom_error, |s| {
-                                s.child(
-                                    div()
-                                        .mt(pixels(6.0))
-                                        .text_size(pixels(11.0))
-                                        .text_color(rgb(0xe6afa4))
-                                        .child("Enter a percentage from 1e-7 to 1e11."),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(pixels(4.0))
-                            .px(pixels(4.0))
-                            .pb(pixels(8.0))
-                            .children(
-                                [
-                                    ("preset-25", "25%", 0.25),
-                                    ("preset-50", "50%", 0.5),
-                                    ("preset-100", "100%", 1.0),
-                                    ("preset-200", "200%", 2.0),
-                                ]
-                                .map(|(id, label, zoom)| {
-                                    Self::button(id, label)
-                                        .flex_1()
-                                        .px_0()
-                                        .bg(rgb(0x292c2e))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.zoom_at(this.center(), zoom, true, cx);
-                                            this.close_zoom(window, cx);
-                                        }))
-                                }),
-                            ),
-                    )
-                    .child(div().h(pixels(1.0)).bg(rgb(BORDER)).my(pixels(4.0)))
-                    .child(row("menu-zoom-in", "Zoom in", "+").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.zoom_step(true, cx);
-                            this.close_zoom(window, cx);
-                        },
-                    )))
-                    .child(row("menu-zoom-out", "Zoom out", "−").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.zoom_step(false, cx);
-                            this.close_zoom(window, cx);
-                        },
-                    )))
-                    .child(
-                        row("menu-fit-all", "Fit all images", "Shift 1").on_click(cx.listener(
-                            |this, _, window, cx| {
-                                this.fit(false, cx);
-                                this.close_zoom(window, cx);
-                            },
-                        )),
-                    )
-                    .child(
-                        row("menu-fit-selection", "Fit selection", "Shift 2")
-                            .when(self.selected.is_empty(), |s| s.text_color(rgb(MUTED)))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.fit(true, cx);
-                                this.close_zoom(window, cx);
-                            })),
-                    )
-                    .child(row("menu-actual-size", "Zoom to 100%", "Shift 0").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.zoom_at(this.center(), 1.0, true, cx);
-                            this.close_zoom(window, cx);
-                        }),
-                    )),
-            )
-    }
-
-    fn empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .left(pixels(self.canvas_left()))
-            .right_0()
-            .top_0()
-            .bottom_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(pixels(18.0))
-            .child(
-                div()
-                    .relative()
-                    .w(pixels(108.0))
-                    .h(pixels(80.0))
-                    .mb(pixels(12.0))
-                    .child(
-                        div()
-                            .absolute()
-                            .left(pixels(3.0))
-                            .top(pixels(13.0))
-                            .w(pixels(52.0))
-                            .h(pixels(60.0))
-                            .bg(rgb(0x212528))
-                            .border_1()
-                            .border_color(rgb(0x3a4143))
-                            .rounded(pixels(6.0)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(pixels(46.0))
-                            .top_0()
-                            .w(pixels(58.0))
-                            .h(pixels(72.0))
-                            .bg(rgb(0x2d332c))
-                            .border_1()
-                            .border_color(rgb(0x555f50))
-                            .rounded(pixels(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgb(ACCENT))
-                            .text_size(pixels(26.0))
-                            .child("+"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(pixels(25.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("A little space for your ideas."),
-            )
-            .child(
-                div()
-                    .text_size(pixels(13.0))
-                    .text_color(rgb(MUTED))
-                    .child("Drop images anywhere. Make room for what inspires you."),
-            )
-            .child(
-                Self::button("empty-add", "Choose images   ↗")
-                    .mt(pixels(5.0))
-                    .border_1()
-                    .border_color(rgb(0x454b42))
-                    .text_color(rgb(ACCENT))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| this.choose_images(cx))),
-            )
-            .child(
-                div()
-                    .text_size(pixels(10.0))
-                    .text_color(rgb(0x666d6b))
-                    .child("PNG, JPG, WEBP, GIF, BMP, TIFF  ·  or paste an image"),
-            )
-    }
-
-    fn rename_modal(&self, input: Entity<TextInput>, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .absolute()
-            .size_full()
-            .bg(rgba(0x00000088))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Self::panel()
-                    .w(pixels(380.0))
-                    .p(pixels(24.0))
-                    .flex()
-                    .flex_col()
-                    .gap(pixels(18.0))
-                    .child(div().text_size(pixels(18.0)).child("Name your board"))
-                    .child(
-                        div()
-                            .border_1()
-                            .border_color(rgb(0x65715c))
-                            .rounded(pixels(6.0))
-                            .p(pixels(5.0))
-                            .child(input),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(pixels(8.0))
-                            .child(
-                                Self::button("cancel-rename", "Cancel").on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.rename = None;
-                                        this.focus.focus(window);
-                                        cx.notify();
-                                    },
-                                )),
-                            )
-                            .child(
-                                Self::button("save-name", "Save name")
-                                    .bg(rgb(ACCENT))
-                                    .text_color(rgb(0x20271e))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.finish_rename(window, cx)
-                                    })),
-                            ),
-                    ),
-            )
-    }
-
-    fn help(&self) -> impl IntoElement {
-        let shortcuts = [
-            ("Boards sidebar", "Ctrl / ⌘ B"),
-            ("New board", "Ctrl / ⌘ N"),
-            ("Add images", "Ctrl / ⌘ O"),
-            ("Paste image", "Ctrl / ⌘ V"),
-            ("Pan canvas", "Drag empty space / Space + drag"),
-            ("Zoom at pointer", "Ctrl / ⌘ + scroll"),
-            ("Zoom in / out", "+ / −"),
-            ("Trackpad", "Scroll to pan · pinch to zoom on Mac"),
-            ("Select several", "Shift + click / Shift + drag"),
-            ("Resize image", "Drag the bottom-right handle"),
-            ("Fit everything", "Shift 1 / F"),
-            ("Fit selection", "Shift 2"),
-            ("Actual size", "Shift 0 / 0"),
-            ("Duplicate", "Ctrl / ⌘ D"),
-            ("Delete selection", "Delete / Backspace"),
-            ("Undo / redo", "Ctrl / ⌘ Z / Shift Z"),
-            ("Rename board", "F2"),
-        ];
-        Self::panel()
-            .absolute()
-            .right(pixels(24.0))
-            .bottom(pixels(76.0))
-            .w(pixels(410.0))
-            .p(pixels(22.0))
-            .flex()
-            .flex_col()
-            .gap(pixels(14.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .text_size(pixels(16.0))
-                    .mb(pixels(5.0))
-                    .child("Make yourself at home"),
-            )
-            .children(shortcuts.map(|(name, key)| {
-                div()
-                    .flex()
-                    .justify_between()
-                    .text_size(pixels(11.0))
-                    .child(div().text_color(rgb(MUTED)).child(name))
-                    .child(key)
-            }))
     }
 }
 
@@ -1493,6 +1158,7 @@ impl Render for Magpie {
             coord(window.viewport_size().height),
         ];
         self.animate_frame(window, cx);
+        let progress = self.sidebar_progress();
         let board = self.library.board();
         let camera = board.camera;
         let viewport = self.viewport;
@@ -1502,7 +1168,7 @@ impl Render for Magpie {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(BG))
+            .bg(rgb(theme::CANVAS))
             .text_color(rgb(TEXT))
             .font_family("Inter")
             .track_focus(&self.focus)
@@ -1540,17 +1206,20 @@ impl Render for Magpie {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.finish_gesture(cx)),
             )
-            .on_scroll_wheel(cx.listener(Self::scroll))
+            .on_scroll(cx.listener(Self::scroll))
+            .on_pinch(cx.listener(Self::pinch))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 let p = window.mouse_position();
                 this.import_paths(paths.paths().to_vec(), [coord(p.x), coord(p.y)], cx);
             }))
-            .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(0x20271f)))
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
                         let spacing = grid_spacing(camera.zoom);
+                        // Dots fade in as they spread apart, so density changes never pop.
+                        let strength = ((spacing - 24.0) / 24.0).clamp(0.0, 1.0) as f32;
+                        let color = Hsla::from(rgb(theme::DOT)).opacity(0.45 + 0.55 * strength);
                         let mut x = camera.x.rem_euclid(spacing);
                         while x < viewport[0] {
                             let mut y = camera.y.rem_euclid(spacing);
@@ -1558,9 +1227,9 @@ impl Render for Magpie {
                                 window.paint_quad(fill(
                                     Bounds::new(
                                         point(bounds.left() + pixels(x), bounds.top() + pixels(y)),
-                                        size(pixels(1.0), pixels(1.0)),
+                                        size(pixels(1.5), pixels(1.5)),
                                     ),
-                                    rgb(0x303437),
+                                    color,
                                 ));
                                 y += spacing;
                             }
@@ -1585,15 +1254,15 @@ impl Render for Magpie {
             }
             let selected = self.selected.contains(&item.id);
             if w.max(h) > 1_000_000.0 {
+                let data = self.store.render_image(&item.asset, window, cx);
                 root = root.child(crate::canvas_image::magnified_image(
-                    item,
-                    camera,
-                    viewport,
-                    self.storage.asset(&item.asset),
-                    window,
-                    cx,
+                    item, camera, viewport, data,
                 ));
             } else {
+                // Corners and shadows scale down with the image, so tiny
+                // thumbnails at low zoom stay crisp rectangles.
+                let radius = (w.min(h) * 0.012).clamp(0.0, 5.0) as f32;
+                let lift = (w.min(h) / 40.0).clamp(0.0, 1.0) as f32;
                 root = root.child(
                     div()
                         .absolute()
@@ -1601,11 +1270,29 @@ impl Render for Magpie {
                         .top(pixels(p[1]))
                         .w(pixels(w))
                         .h(pixels(h))
-                        .bg(rgb(0x25282a))
-                        .shadow_lg()
+                        .rounded(px(radius))
+                        .bg(rgb(theme::IMAGE_BACKDROP))
+                        .shadow(vec![
+                            // Short, dense shadows: wide soft ones band on dark canvases.
+                            BoxShadow {
+                                color: hsla(0., 0., 0., 0.34 * lift),
+                                offset: point(px(0.), px(3. * lift)),
+                                blur_radius: px(7. * lift),
+                                spread_radius: px(-lift),
+                                inset: false,
+                            },
+                            BoxShadow {
+                                color: hsla(0., 0., 0., 0.3 * lift),
+                                offset: point(px(0.), px(1.)),
+                                blur_radius: px(1.5 * lift),
+                                spread_radius: px(0.),
+                                inset: false,
+                            },
+                        ])
                         .child(
-                            img(self.storage.asset(&item.asset))
+                            img(self.store.source(&item.asset))
                                 .size_full()
+                                .rounded(px(radius))
                                 .object_fit(ObjectFit::Contain),
                         ),
                 );
@@ -1621,12 +1308,14 @@ impl Render for Magpie {
                     root = root.child(
                         div()
                             .absolute()
-                            .left(pixels(p[0] + w - 4.0))
-                            .top(pixels(p[1] + h - 4.0))
-                            .size(pixels(8.0))
-                            .bg(rgb(ACCENT))
-                            .border_1()
-                            .border_color(rgb(BG))
+                            .left(pixels(p[0] + w - 5.0))
+                            .top(pixels(p[1] + h - 5.0))
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(rgb(0xf6f6f2))
+                            .border_2()
+                            .border_color(rgb(ACCENT))
+                            .shadow_sm()
                             .cursor(CursorStyle::ResizeUpLeftDownRight),
                     );
                 }
@@ -1640,61 +1329,45 @@ impl Render for Magpie {
                     .top(pixels(start[1].min(end[1])))
                     .w(pixels((end[0] - start[0]).abs()))
                     .h(pixels((end[1] - start[1]).abs()))
-                    .bg(rgba(0xc6d5b512))
+                    .rounded(px(3.))
+                    .bg(Hsla::from(rgb(ACCENT)).opacity(0.07))
                     .border_1()
-                    .border_color(rgb(ACCENT)),
+                    .border_color(Hsla::from(rgb(ACCENT)).opacity(0.8)),
             );
         }
         if board.images.is_empty() {
-            root = root.child(self.empty(cx));
+            root = root.child(self.empty(progress, cx));
         }
-        root = root.child(self.header(cx)).child(self.toolbar(cx)).child(
-            Self::button("help", "?")
-                .absolute()
-                .right(pixels(24.0))
-                .bottom(pixels(26.0))
-                .w(pixels(34.0))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .text_color(rgb(MUTED))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.zoom_input = None;
-                    this.focus.focus(window);
-                    this.help_open = !this.help_open;
-                    cx.notify();
-                })),
-        );
-        if self.boards_open {
-            root = root.child(self.board_sidebar(cx));
+        if cfg!(target_os = "macos") && progress < 1.0 {
+            // A drag strip beside the traffic lights while the sidebar is away.
+            root = root.child(
+                Self::window_drag(div())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(pixels(INSET + TRAFFIC_LIGHT_SPACE))
+                    .h(pixels(INSET * 2.0 + BAR_HEIGHT)),
+            );
+        }
+        root = root
+            .child(self.drop_overlay())
+            .child(self.header(progress, cx))
+            .child(self.toolbar(progress, cx))
+            .child(self.help_button(cx));
+        if progress > 0.0 {
+            root = root.child(self.sidebar(progress, cx));
         }
         if self.help_open {
             root = root.child(self.help());
         }
         if let Some(input) = &self.zoom_input {
-            root = root.child(self.zoom_menu(input.clone(), cx));
+            root = root.child(self.zoom_menu(input.clone(), progress, cx));
         }
-        if let Some(message) = &self.message {
-            root = root.child(
-                div()
-                    .absolute()
-                    .bottom(pixels(88.0))
-                    .left(pixels(self.canvas_left()))
-                    .right_0()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        Self::panel()
-                            .px(pixels(18.0))
-                            .py(pixels(10.0))
-                            .max_w(pixels(700.0))
-                            .text_size(pixels(12.0))
-                            .child(message.clone()),
-                    ),
-            );
+        if let Some(toast) = &self.toast {
+            root = root.child(self.toast_view(toast, progress, cx));
         }
-        if let Some(input) = &self.rename {
-            root = root.child(self.rename_modal(input.clone(), cx));
+        if self.elsewhere {
+            root = root.child(self.elsewhere_overlay(cx));
         }
         root
     }

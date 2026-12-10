@@ -45,6 +45,27 @@ class TestDirectory(tempfile.TemporaryDirectory):
         return super().__exit__(exc_type, exc_value, traceback)
 
 
+# Window geometry at 1280x820 with the sidebar open (see src/app.rs and src/app/chrome.rs).
+SIDEBAR_RIGHT = 246
+CANVAS_CENTER = [(1280 + SIDEBAR_RIGHT) // 2, 410]
+NEW_BOARD = (195, 33)
+HIDE_SIDEBAR = (225, 33)
+SHOW_SIDEBAR = (28, 29)
+ZOOM_MENU = (795, 785)
+GLASS = (33, 35, 37)
+
+
+def row(index):
+    """Centre of a board row in the sidebar."""
+    return 85, 75 + 36 * index
+
+
+def board_actions(index):
+    """The row's "..." button, and the Delete item of the menu it opens."""
+    top = 58 + 36 * index
+    return (222, top + 17), (120, top + 87)
+
+
 def run():
     env = dict(os.environ)
     env.pop("WAYLAND_DISPLAY", None)
@@ -77,7 +98,7 @@ def run():
                 for _ in range(100):
                     if process.poll() is not None:
                         raise AssertionError("App exited during startup")
-                    found = subprocess.run([executable("xdotool"), "search", "--onlyvisible", "--name", "^Magpie$"], env=env, capture_output=True, text=True)
+                    found = subprocess.run([executable("xdotool"), "search", "--onlyvisible", "--name", "Magpie$"], env=env, capture_output=True, text=True)
                     if found.stdout.strip():
                         window = int(found.stdout.splitlines()[0])
                         x("windowmap", window, "windowsize", window, 1280, 820, "windowmove", window, 0, 0, "windowfocus", window)
@@ -116,6 +137,15 @@ def run():
                 current = state()
                 return next(b for b in current["boards"] if b["id"] == current["active"])
 
+            def grab():
+                return ImageGrab.grab(xdisplay=env["DISPLAY"])
+
+            def sidebar_glass():
+                """How many sample points below the board list show the sidebar's glass."""
+                image = grab()
+                samples = [image.getpixel((x, 400))[:3] for x in range(30, 231, 20)]
+                return sum(max(abs(a - b) for a, b in zip(pixel, GLASS)) <= 4 for pixel in samples)
+
             def screen(b, item, rx=0.5, ry=0.5):
                 c = b["camera"]
                 return [round((item["x"] + item["width"] * rx) * c["zoom"] + c["x"]), round((item["y"] + item["height"] * ry) * c["zoom"] + c["y"])]
@@ -124,30 +154,45 @@ def run():
             x("key", "ctrl+n")
             assert len(state()["boards"]) == 2, "New board shortcut"
             x("key", "F2")
-            # A cold software renderer may need time to paint the new dialog
+            # A cold software renderer may need time to paint the inline field
             # and register its text input before native typing can be handled.
+            # The field's accent border runs along the top of the second row.
+            _, y = row(1)
             for _ in range(50):
-                if ImageGrab.grab(xdisplay=env["DISPLAY"]).getpixel((465, 360))[:3] == (34, 36, 38):
+                image = grab()
+                if any(image.getpixel((px, py))[1] > 170 for px in range(90, 111) for py in range(y - 14, y - 9)):
                     break
                 time.sleep(0.1)
             else:
-                raise AssertionError("Rename dialog did not render")
+                raise AssertionError("Inline rename field did not render")
             x("type", "--clearmodifiers", "Smoke board")
             x("key", "Return")
             assert board()["name"] == "Smoke board", "Rename"
             # Board navigation is docked; switching boards leaves it open.
-            x("mousemove", 85, 180, "click", 1)
+            x("mousemove", *row(0), "click", 1)
             assert board()["name"] == "Untitled board", "Sidebar switches boards"
-            x("mousemove", 85, 226, "click", 1)
+            x("mousemove", *row(1), "click", 1)
             assert board()["name"] == "Smoke board", "Sidebar stays open after switching"
-            x("mousemove", 205, 40, "click", 1)
-            assert ImageGrab.grab(xdisplay=env["DISPLAY"]).getpixel((50, 400))[:3] == (23, 25, 27), "Sidebar collapses"
-            x("mousemove", 40, 40, "click", 1)
-            assert ImageGrab.grab(xdisplay=env["DISPLAY"]).getpixel((50, 400))[:3] == (29, 31, 33), "Sidebar reopens"
-            x("mousemove", 100, 98, "click", 1)
+            assert sidebar_glass() >= 9, "Sidebar starts open"
+            x("mousemove", *HIDE_SIDEBAR, "click", 1)
+            time.sleep(0.5)
+            assert sidebar_glass() == 0, "Sidebar collapses"
+            x("mousemove", *SHOW_SIDEBAR, "click", 1)
+            time.sleep(0.5)
+            assert sidebar_glass() >= 9, "Sidebar reopens"
+            x("mousemove", *NEW_BOARD, "click", 1)
             assert len(state()["boards"]) == 3, "New board button"
             x("key", "ctrl+z")
             assert board()["name"] == "Smoke board", "Undo board creation"
+            # Each row's "..." menu deletes its board, and undo brings it back.
+            actions, delete = board_actions(0)
+            x("mousemove", *row(0), "mousemove", *actions, "click", 1)
+            time.sleep(0.3)
+            x("mousemove", *delete, "click", 1)
+            boards = state()["boards"]
+            assert [b["name"] for b in boards] == ["Smoke board"], ("Board menu deletes", boards)
+            x("key", "ctrl+z")
+            assert len(state()["boards"]) == 2 and board()["name"] == "Smoke board", "Undo board deletion"
 
             paths = []
             for number, color in enumerate(["#9fae85", "#987552", "#819bad"]):
@@ -161,14 +206,14 @@ def run():
             atom = d.intern_atom
             uri_type = atom("text/uri-list")
             source.set_selection_owner(atom("XdndSelection"), X.CurrentTime)
-            root.warp_pointer(160, 180)
+            root.warp_pointer(*CANVAS_CENTER)
 
             def send(kind, values):
                 target.send_event(protocol.event.ClientMessage(window=target, client_type=atom(kind), data=(32, values)), event_mask=0)
                 d.flush()
 
             send("XdndEnter", [source.id, 5 << 24, uri_type, 0, 0])
-            send("XdndPosition", [source.id, 0, (160 << 16) | 180, X.CurrentTime, atom("XdndActionCopy")])
+            send("XdndPosition", [source.id, 0, (CANVAS_CENTER[0] << 16) | CANVAS_CENTER[1], X.CurrentTime, atom("XdndActionCopy")])
             deadline = time.time() + 5
             while time.time() < deadline:
                 if not d.pending_events():
@@ -231,8 +276,10 @@ def run():
 
             x("key", "Escape")
             b = board()
-            x("mousemove", 640, 650, "mousedown", 1)
-            x("mousemove", 720, 680)
+            # Three imports form a two-column grid; below and left of its
+            # single bottom image is empty canvas.
+            x("mousemove", 400, 650, "mousedown", 1)
+            x("mousemove", 480, 680)
             x("mouseup", 1)
             camera = board()["camera"]
             assert abs(camera["x"] - b["camera"]["x"] - 80) < 2, "Canvas pan"
@@ -261,10 +308,10 @@ def run():
             x("mousemove", *center, "click", 1)
             x("key", "shift+2")
             selected = board()
-            assert max(abs(a - b) for a, b in zip(screen(selected, selected["images"][0]), [760, 410])) < 2, "Fit selection centers the selected image"
+            assert max(abs(a - b) for a, b in zip(screen(selected, selected["images"][0]), CANVAS_CENTER)) < 2, "Fit selection centers the selected image"
 
             def enter_zoom(value):
-                x("mousemove", 776, 773, "click", 1)
+                x("mousemove", *ZOOM_MENU, "click", 1)
                 time.sleep(0.2)
                 x("key", "ctrl+a")
                 x("type", "--clearmodifiers", value)
@@ -280,7 +327,7 @@ def run():
             for value, expected in [("1000000%", 10000), ("1e11%", 1e9)]:
                 assert enter_zoom(value)["zoom"] == expected, "Zoom far beyond the old upper cap"
                 # The selected solid-color image must still cover the viewport.
-                pixel = ImageGrab.grab(xdisplay=env["DISPLAY"]).getpixel((760, 410))[:3]
+                pixel = grab().getpixel(tuple(CANVAS_CENTER))[:3]
                 assert max(abs(a - b) for a, b in zip(pixel, (159, 174, 133))) <= 2, ("Image renders at extreme zoom", value, pixel)
             assert abs(enter_zoom("0.00001%")["zoom"] - 1e-7) < 1e-16, "Zoom far beyond the old lower cap"
             x("key", "shift+1")
@@ -329,7 +376,7 @@ def run():
             assert reopened == saved, ("Reopen restores boards and camera positions", saved, reopened)
             x("key", "ctrl+q")
             app.wait(timeout=5)
-            print("PASS: native sidebar switching/collapse, board creation/rename, OS file drop, owned imports, move, resize, pan, anchored zoom, zoom menu, extreme scales, fit selection, zoom shortcuts, duplicate, delete, undo/redo, clipboard paste, library locking, restart persistence")
+            print("PASS: native sidebar switching/collapse, board creation/rename/delete menu, OS file drop, owned imports, move, resize, pan, anchored zoom, zoom menu, extreme scales, fit selection, zoom shortcuts, duplicate, delete, undo/redo, clipboard paste, library locking, restart persistence")
             log.close()
     finally:
         if app and app.poll() is None:

@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#111213" />
+    <meta name="description" content="Download Magpie, a quiet, infinite mood board for macOS, Windows and Linux." />
+    <title>Download Magpie</title>
+    <link rel="icon" type="image/png" href="../../assets/magpie-256.png" />
+    <link rel="stylesheet" href="../src/download.css" />
+    <script type="module" src="../src/download.js"></script>
+  </head>
+  <body>
+    <header class="nav">
+      <a class="brand" href="./">
+        <img src="../../assets/magpie-256.png" alt="" width="26" height="26" />
+        Magpie
+      </a>
+      <nav>
+        <a href="../">Open in browser</a>
+        <a href="https://github.com/LachyFS/magpie">GitHub</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero">
+        <img class="mark" src="../../assets/magpie-256.png" alt="" width="88" height="88" />
+        <h1>Collect what catches your eye.</h1>
+        <p class="lede">
+          Magpie is a quiet, infinite mood board. Drop images in, arrange them freely, and zoom
+          from the whole board down to a single pixel.
+        </p>
+        <div class="actions">
+          <a class="button primary" id="primary" href="#downloads">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14" /></svg>
+            <span id="primary-label">Download Magpie</span>
+          </a>
+          <a class="button ghost" href="../">
+            Open in browser
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 16 16 8m0 0H9.5M16 8v6.5" /></svg>
+          </a>
+        </div>
+        <p class="meta" id="primary-meta">Free and open source for macOS, Windows and Linux.</p>
+      </section>
+
+      <figure class="shot">
+        <video
+          id="hero"
+          autoplay
+          muted
+          loop
+          playsinline
+          preload="auto"
+          width="1440"
+          height="900"
+          poster="../media/hero-poster.jpg"
+          aria-label="Magpie gliding across a board of 84 photographs, zooming out to show them all, then diving back in"
+        >
+          <source src="../media/hero.mp4" type="video/mp4" />
+        </video>
+      </figure>
+
+      <section class="downloads" id="downloads" aria-labelledby="downloads-title">
+        <h2 id="downloads-title">All downloads <span id="release-version"></span></h2>
+        <div class="grid">
+          <article class="platform" data-os="mac">
+            <h3>macOS</h3>
+            <p>macOS 11 or later</p>
+            <a class="file" data-asset="macos-aarch64.dmg">Apple Silicon <span>.dmg</span></a>
+            <a class="file" data-asset="macos-x86_64.dmg">Intel <span>.dmg</span></a>
+          </article>
+          <article class="platform" data-os="windows">
+            <h3>Windows</h3>
+            <p>Windows 10 or 11</p>
+            <a class="file" data-asset="windows-x86_64.zip">x64 <span>.zip</span></a>
+          </article>
+          <article class="platform" data-os="linux">
+            <h3>Linux</h3>
+            <p>Ubuntu 22.04+, Debian 12+</p>
+            <a class="file" data-asset="linux-x86_64.deb">Debian package <span>.deb</span></a>
+            <a class="file" data-asset="linux-x86_64.tar.gz">Portable <span>.tar.gz</span></a>
+          </article>
+        </div>
+        <p class="fineprint">
+          Builds aren't notarized or code-signed yet, so your system may ask before opening Magpie the
+          first time. Each release includes
+          <a data-asset="SHA256SUMS.txt">SHA-256 checksums</a> and
+          <a href="https://github.com/LachyFS/magpie/releases">release notes</a>.
+        </p>
+      </section>
+    </main>
+
+    <footer>
+      <span>Apache-2.0</span>
+      <span aria-hidden="true">·</span>
+      <span>Made with Rust and GPUI</span>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/LachyFS/magpie">Source</a>
+    </footer>
+  </body>
+</html>

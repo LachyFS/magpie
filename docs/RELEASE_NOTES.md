@@ -1,8 +1,21 @@
-Collect what catches your eye. Magpie is a native mood board built with Rust and GPUI.
+Collect what catches your eye. Magpie is a native mood board built with Rust and GPUI, and it now runs in the browser too.
 
-- New Collector app icon: a magpie carrying a sage image card on a cream tile.
-- Updated icons in macOS app bundles, Windows executables, and Linux launchers.
-- The README now shows the selected icon, including in downloaded packages.
+- **Browser version.** The same app compiles to WebAssembly on GPUI 0.3's web platform. Boards and images are stored in the browser's IndexedDB. Images arrive through the file picker, drag and drop, or paste.
+- **Download page.** A new page shows the app at work and picks the right download for your system. The browser version links to it from the sidebar.
+- **Refined interface.** Quieter glass panels with tighter shadows, the bundled Inter typeface, and a full icon set. Menus and the shortcuts panel are nearly opaque, so they stay legible over photos.
+- **Boards sidebar.** Collapse it from its header or with Ctrl/Cmd+B. Every board has a **⋯** menu (also on right-click) to rename or delete it, and names can be edited in place.
+- **Tidier imports.** New images land in a centred grid, stay selected, and are brought into view.
+- **Simpler icon.** The app icon is now just the magpie on its cream tile.
+- **GPUI 0.3 and Rust 1.100.** macOS pinch-to-zoom now comes from GPUI itself, replacing Magpie's AppKit bridge.
+
+### Fixes
+
+- An invisible drop target in the middle of the window no longer swallows clicks and scrolling.
+- In the browser, reloading the page no longer reports that Magpie is open in another tab.
+
+### Security
+
+All Rust and npm dependencies were audited with `cargo audit` and `npm audit`, and CI now runs both on every change. The update resolves four RustSec advisories in `serde_json` (RUSTSEC-2026-0649, -0650, -0659) and `url` (RUSTSEC-2026-0592), an unsoundness advisory in `rustix` (RUSTSEC-2026-0486), and several yanked crates. Five transitive dependencies of GPUI are flagged as unmaintained with no replacement available yet: `paste`, `ttf-parser`, `zbus_names`, `zvariant`, and `zvariant_derive`. None of them has a known vulnerability.
 
 ### Downloads
 

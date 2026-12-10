@@ -48,6 +48,23 @@ Install your GPU's Vulkan driver as well (`mesa-vulkan-drivers` for supported Me
 
 Use a current graphics driver. Older Mesa 23.x software Vulkan drivers can produce a blank GPUI window ([upstream report](https://github.com/zed-industries/zed/issues/16414)). The GUI test runs on Ubuntu 24.04 for its newer Mesa driver; compilation stays on Ubuntu 22.04 to retain the older glibc baseline.
 
+## Browser build and site
+
+CI builds the browser version on every change with `.github/workflows/web.yml`. It runs Clippy for `wasm32-unknown-unknown`, installs the `wasm-bindgen` CLI at the version in `Cargo.lock`, and runs `scripts/build_web.sh`. The result is uploaded as the `magpie-web` artifact: the app at the root and the download page at `download/`.
+
+The site is not deployed automatically. To publish it on GitHub Pages:
+
+1. In the repository settings, open **Pages** and set the source to **GitHub Actions**. This only needs to happen once.
+2. Run the **Deploy site** workflow (`.github/workflows/pages.yml`) from the Actions tab, usually after publishing a release.
+
+The download page reads the latest release from the GitHub API in the visitor's browser and links each platform to its asset. If the API is unreachable, the buttons fall back to the latest release page, so a deploy never needs a new release first.
+
+The Vite version and every npm dependency are pinned in `web/package-lock.json`. `npm ci --ignore-scripts` installs them without running package scripts.
+
+## Dependency audit
+
+The **Dependency audit** job in `ci.yml` runs `cargo audit` against `Cargo.lock` and `npm audit` against `web/package-lock.json`. Either one fails CI on a known vulnerability. RustSec warnings for unmaintained crates are reported without failing; the current ones come from GPUI's own dependencies and are listed in the release notes. Before tagging a release, check the job's latest run for new warnings.
+
 ## Local packaging
 
 Build for a target, then package it on its native OS:

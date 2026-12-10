@@ -5,24 +5,27 @@ use magpie::{
     model::{Camera, ImageItem},
     navigation::clip_rect,
 };
-use std::path::PathBuf;
+use std::sync::Arc;
 
 pub fn magnified_image(
     item: &ImageItem,
     camera: Camera,
     viewport: [f64; 2],
-    path: PathBuf,
-    window: &mut Window,
-    cx: &mut App,
+    data: Option<Arc<RenderImage>>,
 ) -> impl IntoElement {
     let origin = camera.screen([item.x, item.y]);
     let dimensions = [item.width * camera.zoom, item.height * camera.zoom];
-    let data = window.use_asset::<ImageAssetLoader>(&Resource::Path(path.into()), cx);
     canvas(
         move |_, _, _| data,
         move |_, data, window, _| {
-            paint_rect(origin, dimensions, viewport, rgb(0x25282a).into(), window);
-            let Some(Ok(data)) = data else {
+            paint_rect(
+                origin,
+                dimensions,
+                viewport,
+                rgb(crate::theme::IMAGE_BACKDROP).into(),
+                window,
+            );
+            let Some(data) = data else {
                 return;
             };
             let size = data.size(0);
@@ -65,6 +68,7 @@ pub fn magnified_image(
     .size_full()
 }
 
+/// A crisp outline drawn in viewport space, so it survives any magnification.
 pub fn selection_outline(
     origin: [f64; 2],
     dimensions: [f64; 2],
@@ -73,15 +77,16 @@ pub fn selection_outline(
     canvas(
         |_, _, _| (),
         move |_, _, window, _| {
-            let [x, y] = [origin[0] - 3.0, origin[1] - 3.0];
-            let [w, h] = [dimensions[0] + 6.0, dimensions[1] + 6.0];
+            let [x, y] = [origin[0] - 2.0, origin[1] - 2.0];
+            let [w, h] = [dimensions[0] + 4.0, dimensions[1] + 4.0];
+            let color: Hsla = rgb(crate::theme::ACCENT).into();
             for (origin, size) in [
-                ([x, y], [w, 1.0]),
-                ([x, y + h - 1.0], [w, 1.0]),
-                ([x, y], [1.0, h]),
-                ([x + w - 1.0, y], [1.0, h]),
+                ([x, y], [w, 1.5]),
+                ([x, y + h - 1.5], [w, 1.5]),
+                ([x, y], [1.5, h]),
+                ([x + w - 1.5, y], [1.5, h]),
             ] {
-                paint_rect(origin, size, viewport, rgb(0xc6d5b5).into(), window);
+                paint_rect(origin, size, viewport, color, window);
             }
         },
     )

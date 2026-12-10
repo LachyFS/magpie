@@ -25,3 +25,31 @@ jobs:
     with:
       ref: ${{ github.sha }}
 
+
+  web:
+    uses: ./.github/workflows/web.yml
+    with:
+      ref: ${{ github.sha }}
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        with:
+          toolchain: '1.100.0'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked --version 0.23.0
+      # Fails on any RustSec vulnerability in Cargo.lock, for every target.
+      - name: Audit Rust dependencies
+        run: cargo audit
+      - name: Audit npm dependencies
+        run: npm audit --prefix web

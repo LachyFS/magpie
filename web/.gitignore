@@ -1,0 +1,3 @@
+node_modules/
+# wasm-bindgen output, written by scripts/build_web.sh
+src/pkg/
