@@ -130,7 +130,11 @@ impl Magpie {
             let view = cx.weak_entity();
             let mut app = cx.to_async();
             crate::web::on_page_hide(move || {
-                let _ = view.update(&mut app, |this, _| this.store.save(&this.library));
+                let _ = view.update(&mut app, |this, cx| {
+                    if this.save_task.take().is_some() {
+                        this.write_library(cx);
+                    }
+                });
             });
         }
         let view = cx.weak_entity();
@@ -265,7 +269,10 @@ impl Magpie {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
-            let _ = this.update(cx, |this, cx| this.write_library(cx));
+            let _ = this.update(cx, |this, cx| {
+                this.save_task = None;
+                this.write_library(cx);
+            });
         }));
         cx.notify();
     }
@@ -987,14 +994,12 @@ impl Magpie {
             }
         }
         // A click that moved nothing has nothing to save.
-        let (pan, changed) = match &self.gesture {
-            Some(Gesture::Pan { camera, .. }) => (true, *camera != self.library.board().camera),
-            _ => (
-                false,
-                self.before_gesture
-                    .as_ref()
-                    .is_some_and(|before| *before != self.library),
-            ),
+        let changed = match &self.gesture {
+            Some(Gesture::Pan { camera, .. }) => *camera != self.library.board().camera,
+            _ => self
+                .before_gesture
+                .as_ref()
+                .is_some_and(|before| *before != self.library),
         };
         if let Some(before) = self.before_gesture.take()
             && before != self.library
@@ -1002,11 +1007,7 @@ impl Magpie {
             self.history.checkpoint(&before);
         }
         if self.gesture.take().is_some() && changed {
-            if pan {
-                self.save_later(cx);
-            } else {
-                self.save(cx);
-            }
+            self.save(cx);
         }
     }
 
