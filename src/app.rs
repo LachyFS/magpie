@@ -96,9 +96,6 @@ pub struct Magpie {
     motion: Option<(Instant, CameraTransition)>,
     importing: bool,
     save_task: Option<Task<()>>,
-    /// Changes made while a browser save window is open, written when it ends.
-    #[cfg(target_family = "wasm")]
-    save_pending: bool,
     toast: Option<Toast>,
     toast_task: Option<Task<()>>,
     toasts: usize,
@@ -163,8 +160,6 @@ impl Magpie {
             motion: None,
             importing: false,
             save_task: None,
-            #[cfg(target_family = "wasm")]
-            save_pending: false,
             toast: None,
             toast_task: None,
             toasts: 0,
@@ -251,34 +246,26 @@ impl Magpie {
         cx.notify();
     }
 
-    /// Saves after a short pause, so pans and zooms don't write every frame.
-    /// A browser tab can close without warning, and a write that starts while
-    /// the page unloads may never land. There, the first change is written at
-    /// once and any that follow are written together when the pause ends.
+    /// Saves an edit. A browser tab can close without warning, and a write
+    /// that starts while the page unloads may never land, so there an edit is
+    /// written at once. The desktop app saves after a pause and when it quits.
     fn save(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_family = "wasm")]
-        {
-            if self.save_task.is_some() {
-                self.save_pending = true;
-                return;
-            }
+        if cfg!(target_family = "wasm") {
+            self.save_task = None;
             self.write_library(cx);
+            cx.notify();
+        } else {
+            self.save_later(cx);
         }
+    }
+
+    /// Saves after a short pause, so pans and zooms don't write every frame.
+    fn save_later(&mut self, cx: &mut Context<Self>) {
         self.save_task = Some(cx.spawn(async |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                #[cfg(target_family = "wasm")]
-                {
-                    this.save_task = None;
-                    if std::mem::take(&mut this.save_pending) {
-                        this.save(cx);
-                    }
-                }
-                #[cfg(not(target_family = "wasm"))]
-                this.write_library(cx);
-            });
+            let _ = this.update(cx, |this, cx| this.write_library(cx));
         }));
         cx.notify();
     }
@@ -754,7 +741,7 @@ impl Magpie {
                 anchor,
             },
         ));
-        self.save(cx);
+        self.save_later(cx);
     }
 
     fn animate_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -763,7 +750,7 @@ impl Magpie {
             self.library.board_mut().camera = transition.sample(progress);
             if progress >= 1.0 {
                 self.motion = None;
-                self.save(cx);
+                self.save_later(cx);
             } else {
                 window.request_animation_frame();
             }
@@ -813,7 +800,7 @@ impl Magpie {
         } else {
             self.motion = None;
             self.library.board_mut().camera = camera;
-            self.save(cx);
+            self.save_later(cx);
         }
     }
 
@@ -1000,12 +987,14 @@ impl Magpie {
             }
         }
         // A click that moved nothing has nothing to save.
-        let changed = match &self.gesture {
-            Some(Gesture::Pan { camera, .. }) => *camera != self.library.board().camera,
-            _ => self
-                .before_gesture
-                .as_ref()
-                .is_some_and(|before| *before != self.library),
+        let (pan, changed) = match &self.gesture {
+            Some(Gesture::Pan { camera, .. }) => (true, *camera != self.library.board().camera),
+            _ => (
+                false,
+                self.before_gesture
+                    .as_ref()
+                    .is_some_and(|before| *before != self.library),
+            ),
         };
         if let Some(before) = self.before_gesture.take()
             && before != self.library
@@ -1013,7 +1002,11 @@ impl Magpie {
             self.history.checkpoint(&before);
         }
         if self.gesture.take().is_some() && changed {
-            self.save(cx);
+            if pan {
+                self.save_later(cx);
+            } else {
+                self.save(cx);
+            }
         }
     }
 
@@ -1054,7 +1047,7 @@ impl Magpie {
                 camera.x += coord(delta.x);
                 camera.y += coord(delta.y);
             }
-            self.save(cx);
+            self.save_later(cx);
         }
         cx.stop_propagation();
     }

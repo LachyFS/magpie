@@ -20,7 +20,7 @@ use std::{
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
-use web_sys::{IdbDatabase, IdbRequest, IdbTransactionMode};
+use web_sys::{IdbDatabase, IdbRequest, IdbTransaction, IdbTransactionMode};
 
 const DB_NAME: &str = "magpie";
 const FILES: &str = "files";
@@ -57,6 +57,8 @@ thread_local! {
     static DRAG_HOVER: Cell<bool> = const { Cell::new(false) };
     static TAB_ID: String = uuid::Uuid::new_v4().to_string();
     static KEEP_ALIVE: RefCell<Vec<Listener>> = const { RefCell::new(Vec::new()) };
+    /// Writes queued but not yet committed.
+    static WRITING: Cell<usize> = const { Cell::new(0) };
 }
 
 fn send(event: WebEvent) {
@@ -103,9 +105,9 @@ pub fn is_mac() -> bool {
         || agent.contains("iPad")
 }
 
-/// Waits for an IndexedDB request to settle. Both handlers are dropped
-/// afterwards, so neither they nor the request's result outlive the call.
-async fn settle(request: &IdbRequest) -> anyhow::Result<JsValue> {
+/// Waits for `success` or `failure` on `target`, then removes both
+/// listeners, so neither they nor what they capture outlive the wait.
+async fn wait_for(target: &web_sys::EventTarget, success: &str, failure: &str) -> bool {
     let (sender, receiver) = futures::channel::oneshot::channel();
     let sender = Rc::new(Cell::new(Some(sender)));
     let handler = |succeeded: bool| {
@@ -116,19 +118,39 @@ async fn settle(request: &IdbRequest) -> anyhow::Result<JsValue> {
             }
         })
     };
-    let (success, failure) = (handler(true), handler(false));
-    request.set_onsuccess(Some(success.as_ref().unchecked_ref()));
-    request.set_onerror(Some(failure.as_ref().unchecked_ref()));
+    let listeners = [(success, handler(true)), (failure, handler(false))];
+    for (name, listener) in &listeners {
+        let _ = target.add_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
+    }
     let succeeded = receiver.await.unwrap_or(false);
-    request.set_onsuccess(None);
-    request.set_onerror(None);
-    if succeeded {
+    for (name, listener) in &listeners {
+        let _ = target.remove_event_listener_with_callback(name, listener.as_ref().unchecked_ref());
+    }
+    succeeded
+}
+
+/// Waits for an IndexedDB request to settle.
+async fn settle(request: &IdbRequest) -> anyhow::Result<JsValue> {
+    if wait_for(request, "success", "error").await {
         request.result().map_err(js_error)
     } else {
         Err(match request.error() {
             Ok(Some(error)) => js_error(error.into()),
             _ => anyhow::anyhow!("IndexedDB request failed"),
         })
+    }
+}
+
+/// Waits for a write transaction to commit. A write can fail after its
+/// request succeeded, for example when storage runs out at commit time.
+async fn commit(transaction: &IdbTransaction) -> anyhow::Result<()> {
+    if wait_for(transaction, "complete", "abort").await {
+        Ok(())
+    } else {
+        Err(transaction.error().map_or_else(
+            || anyhow::anyhow!("IndexedDB write was aborted"),
+            |error| js_error(error.into()),
+        ))
     }
 }
 
@@ -204,16 +226,22 @@ fn put(key: String, value: JsValue) {
     };
     // Queue the write before returning rather than in the spawned task, so a
     // save made while the page unloads is already with the browser.
-    let request = database
+    let queued = database
         .transaction_with_str_and_mode(FILES, IdbTransactionMode::Readwrite)
-        .and_then(|transaction| transaction.object_store(FILES))
-        .and_then(|store| store.put_with_key(&value, &JsValue::from_str(&key)))
+        .and_then(|transaction| {
+            transaction
+                .object_store(FILES)?
+                .put_with_key(&value, &JsValue::from_str(&key))?;
+            Ok(transaction)
+        })
         .map_err(js_error);
+    WRITING.with(|writing| writing.set(writing.get() + 1));
     spawn_local(async move {
-        let result = match request {
-            Ok(request) => settle(&request).await.map(drop),
+        let result = match queued {
+            Ok(transaction) => commit(&transaction).await,
             Err(error) => Err(error),
         };
+        WRITING.with(|writing| writing.set(writing.get() - 1));
         if let Err(error) = result {
             let message = error.to_string();
             web_sys::console::error_1(&format!("Couldn't save {key}: {message}").into());
@@ -304,7 +332,7 @@ impl WebStore {
         if !self.writable.load(Ordering::SeqCst) {
             return false;
         }
-        if replaced() {
+        if !holds_library() {
             self.writable.store(false, Ordering::SeqCst);
             send(WebEvent::Replaced);
             return false;
@@ -355,32 +383,71 @@ fn now() -> f64 {
     js_sys::Date::now()
 }
 
-fn owner() -> Option<(String, f64)> {
+/// The tab that holds the library, when it last checked in, and whether it
+/// has let go. The record outlives its tab, so an older tab that wakes up
+/// later can still tell that it was replaced.
+struct Owner {
+    id: String,
+    time: f64,
+    released: bool,
+}
+
+fn owner() -> Option<Owner> {
     let value = browser()
         .local_storage()
         .ok()??
         .get_item(OWNER_KEY)
         .ok()??;
-    let (id, time) = value.split_once(' ')?;
-    Some((id.to_owned(), time.parse().ok()?))
+    let mut parts = value.split(' ');
+    Some(Owner {
+        id: parts.next()?.to_owned(),
+        time: parts.next()?.parse().ok()?,
+        released: parts.next() == Some("released"),
+    })
 }
 
-/// Whether another tab holds the library and is still alive.
-fn replaced() -> bool {
+fn set_owner(released: bool) {
     let me = TAB_ID.with(Clone::clone);
-    owner().is_some_and(|(id, time)| id != me && now() - time < OWNER_TIMEOUT_MS)
+    let state = if released { " released" } else { "" };
+    if let Ok(Some(storage)) = browser().local_storage() {
+        let _ = storage.set_item(OWNER_KEY, &format!("{me} {}{state}", now()));
+    }
+}
+
+/// Whether the owner record still names this tab.
+fn holds_library() -> bool {
+    let me = TAB_ID.with(Clone::clone);
+    owner().is_none_or(|owner| owner.id == me)
 }
 
 /// Claims the library for this tab unless another tab is active, or `force`.
 pub fn claim_tab(force: bool) -> bool {
-    if replaced() && !force {
+    let me = TAB_ID.with(Clone::clone);
+    let busy = owner().is_some_and(|owner| {
+        owner.id != me && !owner.released && now() - owner.time < OWNER_TIMEOUT_MS
+    });
+    if busy && !force {
         return false;
     }
-    let me = TAB_ID.with(Clone::clone);
-    if let Ok(Some(storage)) = browser().local_storage() {
-        let _ = storage.set_item(OWNER_KEY, &format!("{me} {}", now()));
-    }
+    set_owner(false);
     true
+}
+
+thread_local! {
+    static FLUSH: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+}
+
+fn flush() {
+    FLUSH.with(|flush| {
+        if let Some(flush) = flush.borrow_mut().as_mut() {
+            flush();
+        }
+    });
+}
+
+/// Sets what to write when the tab is hidden or the page goes away.
+pub fn on_page_hide(callback: impl FnMut() + 'static) {
+    FLUSH.with(|flush| *flush.borrow_mut() = Some(Box::new(callback)));
 }
 
 fn start_heartbeat(writable: Arc<AtomicBool>) {
@@ -388,11 +455,11 @@ fn start_heartbeat(writable: Arc<AtomicBool>) {
         if !writable.load(Ordering::SeqCst) {
             return;
         }
-        if replaced() {
+        if holds_library() {
+            set_owner(false);
+        } else {
             writable.store(false, Ordering::SeqCst);
             send(WebEvent::Replaced);
-        } else {
-            claim_tab(true);
         }
     });
     let _ = browser().set_interval_with_callback_and_timeout_and_arguments_0(
@@ -401,35 +468,30 @@ fn start_heartbeat(writable: Arc<AtomicBool>) {
     );
     tick.forget();
 
-    // Hand ownership back when the page goes away, so reloading this tab
-    // doesn't find its own previous heartbeat and think another tab has it.
-    let me = TAB_ID.with(Clone::clone);
-    let release = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-        if owner().is_some_and(|(id, _)| id == me)
-            && let Ok(Some(storage)) = browser().local_storage()
-        {
-            let _ = storage.remove_item(OWNER_KEY);
+    // Write what's pending, then let go, so reloading this tab can take the
+    // library straight back instead of waiting for its own heartbeat to expire.
+    let window: &web_sys::EventTarget = &browser();
+    // Leaving in the instant between an edit and its commit would lose it.
+    listen(window, "beforeunload", |event| {
+        if WRITING.with(Cell::get) > 0 {
+            event.prevent_default();
+            event
+                .unchecked_ref::<web_sys::BeforeUnloadEvent>()
+                .set_return_value("Magpie is still saving.");
         }
     });
-    let _ =
-        browser().add_event_listener_with_callback("pagehide", release.as_ref().unchecked_ref());
-    release.forget();
-}
-
-/// Calls `flush` when the tab is hidden or the page goes away, so a change
-/// still waiting on the save debounce is written before the tab can close.
-pub fn on_page_hide(flush: impl FnMut() + 'static) {
-    let flush = Rc::new(RefCell::new(flush));
-    let on_hide = flush.clone();
-    listen(browser().as_ref(), "pagehide", move |_| {
-        (on_hide.borrow_mut())()
+    listen(window, "pagehide", |_| {
+        flush();
+        if holds_library() {
+            set_owner(true);
+        }
     });
-    listen(browser().as_ref(), "visibilitychange", move |_| {
+    listen(window, "visibilitychange", |_| {
         let hidden = browser().document().is_some_and(|document| {
             document.visibility_state() == web_sys::VisibilityState::Hidden
         });
         if hidden {
-            (flush.borrow_mut())();
+            flush();
         }
     });
 }
