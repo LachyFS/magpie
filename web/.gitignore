@@ -1,3 +1,5 @@
 node_modules/
 # wasm-bindgen output, written by scripts/build_web.sh
 src/pkg/
+# Vercel output, written by scripts/vercel_build.sh
+dist/
