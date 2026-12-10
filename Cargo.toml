@@ -1,6 +1,6 @@
 [package]
 name = "magpie"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 description = "Collect what catches your eye. A native infinite mood board, built with Rust and GPUI."
 license = "Apache-2.0"
@@ -9,25 +9,65 @@ readme = "README.md"
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:unicode-segmentation", "dep:env_logger", "dep:objc", "dep:block", "dep:cocoa", "dep:raw-window-handle"]
+desktop = ["dep:gpui", "dep:gpui_platform", "dep:unicode-segmentation", "dep:env_logger"]
 
 [dependencies]
 anyhow = "1"
-directories = "6"
-gpui = { version = "=0.2.2", optional = true }
+log = "0.4"
+gpui = { version = "=0.3.0", optional = true, default-features = false, features = ["font-kit", "x11", "wayland"] }
+# The web platform's `multithreaded` default needs nightly atomics and
+# cross-origin isolation headers. Magpie runs single-threaded in the browser.
+gpui_platform = { version = "=0.3.0", optional = true, default-features = false, features = ["font-kit", "x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
-tempfile = "3"
 uuid = { version = "1", features = ["v4", "serde"] }
+web-time = "1"
 unicode-segmentation = { version = "1", optional = true }
-env_logger = { version = "0.11", optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-objc = { version = "0.2", optional = true }
-block = { version = "0.1", optional = true }
-cocoa = { version = "0.26", optional = true }
-raw-window-handle = { version = "0.6", optional = true }
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+directories = "6"
+env_logger = { version = "0.11", optional = true }
+tempfile = "3"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+futures = "0.3"
+js-sys = "0.3"
+uuid = { version = "1", features = ["js"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Blob",
+    "ClipboardEvent",
+    "DataTransfer",
+    "Document",
+    "DomException",
+    "DomRect",
+    "DragEvent",
+    "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "HtmlElement",
+    "HtmlInputElement",
+    "IdbCursorWithValue",
+    "IdbDatabase",
+    "IdbFactory",
+    "IdbObjectStore",
+    "IdbOpenDbRequest",
+    "IdbRequest",
+    "IdbTransaction",
+    "IdbTransactionMode",
+    "IdbVersionChangeEvent",
+    "Location",
+    "MouseEvent",
+    "Navigator",
+    "Storage",
+    "StorageManager",
+    "Window",
+    "console",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
@@ -43,3 +83,10 @@ debug = 0
 [profile.release]
 lto = "thin"
 strip = true
+
+# Smaller browser download; the canvas stays smooth at opt-level "s".
+[profile.web]
+inherits = "release"
+opt-level = "s"
+codegen-units = 1
+panic = "abort"

@@ -1,11 +1,11 @@
-<img src="assets/magpie-256.png" width="96" height="96" alt="Magpie: a bird carrying an image card">
+<img src="assets/magpie-256.png" width="96" height="96" alt="Magpie: a charcoal-and-ivory magpie on a cream tile">
 
 # Magpie
 
 [![CI](https://github.com/LachyFS/magpie/actions/workflows/ci.yml/badge.svg)](https://github.com/LachyFS/magpie/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LachyFS/magpie)](https://github.com/LachyFS/magpie/releases/latest)
 
-Collect what catches your eye. A native mood board app built in **Rust + GPUI**, with a dark infinite canvas and just a few floating controls.
+Collect what catches your eye. A native mood board app built in **Rust + GPUI**, with a dark infinite canvas and just a few floating controls. It also runs in the browser.
 
 [![Download for macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple_Silicon-596d68?style=for-the-badge&logo=apple&logoColor=white&labelColor=17191b)](https://github.com/LachyFS/magpie/releases/download/v0.1.3/magpie-0.1.3-macos-aarch64.dmg)
 [![Download for Linux as a Debian package](https://img.shields.io/badge/Linux-DEB-596d68?style=for-the-badge&logo=linux&logoColor=white&labelColor=17191b)](https://github.com/LachyFS/magpie/releases/download/v0.1.3/magpie-0.1.3-linux-x86_64.deb)
@@ -13,7 +13,7 @@ Collect what catches your eye. A native mood board app built in **Rust + GPUI**,
 
 [macOS Intel](https://github.com/LachyFS/magpie/releases/download/v0.1.3/magpie-0.1.3-macos-x86_64.dmg) · [Linux portable](https://github.com/LachyFS/magpie/releases/download/v0.1.3/magpie-0.1.3-linux-x86_64.tar.gz)
 
-![Magpie's dark infinite canvas with a collection of forest, lake, and mountain photographs](docs/screenshots/canvas.png)
+![Magpie's dark infinite canvas with a board of nine landscape photographs, one of them selected](docs/screenshots/canvas.png)
 
 ## Download
 
@@ -39,18 +39,33 @@ Zoom smoothly around the pointer, enter an exact percentage, or jump straight to
 
 ![Magpie's zoom menu with an editable percentage, presets, and fit controls](docs/screenshots/zoom.png)
 
-Switch boards or start a new collection in one click:
+Switch boards in one click. Each board's **⋯** menu renames or deletes it:
 
-![Magpie's collapsible sidebar with three local boards and a new-board action](docs/screenshots/boards.png)
+![Magpie's collapsible sidebar with four boards and the rename/delete menu open on one of them](docs/screenshots/boards.png)
 
 <details>
 <summary>A fresh canvas</summary>
 
-![A new empty Magpie board with drag-and-drop and choose-images instructions](docs/screenshots/empty.png)
+![A new empty Magpie board with drop, paste, and choose-images instructions](docs/screenshots/empty.png)
 
 </details>
 
 These are captures of the running app. [Demo photo credits and screenshot instructions](docs/SCREENSHOTS.md).
+
+## In the browser
+
+The same app compiles to WebAssembly with GPUI's web platform. It renders with WebGPU, or WebGL2 where WebGPU is unavailable. Boards and images are stored in the browser's IndexedDB for that site, so they stay on your device and are separate from the desktop library. One tab edits the library at a time; a second tab offers to take over.
+
+Images arrive through the file picker, drag and drop, or paste. A **Get the desktop app** link in the sidebar opens the download page in a new tab.
+
+Build the site with:
+
+```sh
+./scripts/build_web.sh
+python3 -m http.server --directory dist/web
+```
+
+The script compiles the `wasm32-unknown-unknown` target, generates bindings, and bundles `web/` with Vite. It needs Node 20.19 or later and the `wasm-bindgen` CLI at the version in `Cargo.lock`; if that CLI is missing, the script prints the install command. `dist/web/` is a static site: the app at the root and the download page at `download/`. Any static host works; the **Deploy site** workflow publishes it to GitHub Pages.
 
 ## Build from source
 
@@ -62,7 +77,7 @@ cd magpie
 ./run.sh ~/Pictures/reference.jpg ~/Pictures/palette.png
 ```
 
-The Rust toolchain is pinned in `rust-toolchain.toml`; rustup installs it automatically. On Linux, GPUI needs a Vulkan-capable graphics driver and the X11/Wayland development libraries. On Ubuntu/Debian:
+The Rust toolchain (1.100) is pinned in `rust-toolchain.toml`; rustup installs it automatically. Magpie uses GPUI 0.3 from crates.io. On Linux, GPUI needs a Vulkan-capable graphics driver and the X11/Wayland development libraries. On Ubuntu/Debian:
 
 ```sh
 sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libfontconfig1-dev libfreetype-dev libssl-dev
@@ -70,7 +85,7 @@ sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbc
 
 You can also use `cargo run --locked` directly. The launch script adds Rust's default installation directory to `PATH` and uses optional local Linux libraries from `.local/` when present. The checked-in lockfile retains libc 0.2.186 for compatibility with GPUI's transitive xattr dependency.
 
-GitHub Actions builds Linux, macOS (both architectures), and Windows packages. Linux also runs the native end-to-end smoke test. macOS needs full Xcode with Metal command-line tools; Windows needs the MSVC toolchain and Windows SDK shader compiler. On Windows, launch development builds with `cargo run --locked`.
+GitHub Actions builds Linux, macOS (both architectures), Windows, and the browser bundle, and audits Rust and npm dependencies for known vulnerabilities. Linux also runs the native end-to-end smoke test. macOS needs full Xcode with Metal command-line tools; Windows needs the MSVC toolchain and Windows SDK shader compiler. On Windows, launch development builds with `cargo run --locked`.
 
 For an optimized local build, use `cargo build --release --locked` and run `target/release/magpie` (`magpie.exe` on Windows). [Packaging and release instructions](docs/RELEASING.md).
 
@@ -80,11 +95,11 @@ For an optimized local build, use `cargo build --release --locked` and run `targ
 - Drag an image to move it. Select one image and drag its bottom-right handle to resize while preserving its aspect ratio.
 - Drag empty space to pan. Hold Space to pan from anywhere. Mouse-wheel and two-finger scrolling also pan; Shift+wheel pans horizontally. Hold Ctrl/Cmd while scrolling to zoom around the pointer. On macOS, pinch the trackpad to zoom.
 - Shift-click images to select several, or Shift-drag empty space to draw a selection rectangle.
-- Use **+ New board** in the left sidebar to start a collection, then click a board to switch. Rename and delete actions sit at the bottom of the sidebar. Collapse it with **‹**, and reopen it with **☰** or **Ctrl/Cmd+B**. Deleted boards and images can be restored with Undo during the same session.
-- A small spinner appears during imports and saving; the canvas stays free of status text when idle.
+- Use **+** in the sidebar header to start a collection, then click a board to switch. Hover a board and click **⋯**, or right-click it, to rename or delete it; double-click a name to rename it in place. The sidebar button collapses the sidebar, and **Ctrl/Cmd+B** toggles it. Deleted boards and images can be restored with Undo during the same session.
+- New images land in a tidy grid in the middle of the view and stay selected, so you can move them together. A short notice confirms each import; otherwise the canvas stays free of status text.
 - Click the zoom percentage to enter any scale or pick a preset. The **− / +** buttons ease between useful steps; **Fit** brings all images into view. Fit selection keeps your selection intact.
 - Zoom keeps going far beyond ordinary presets, from **0.0000001% to 100,000,000,000%**. These are numerical safety bounds, not literal infinite precision. The grid adapts at every scale, and camera/image coordinates use double precision.
-- The **?** button shows keyboard shortcuts.
+- The keyboard button in the bottom-right corner, or **?**, shows keyboard shortcuts.
 
 | Action | Shortcut |
 | --- | --- |
@@ -102,6 +117,7 @@ For an optimized local build, use `cargo build --release --locked` and run `targ
 | Reset zoom to 100% | Shift+0 / 0 |
 | Select / pan tool | V / H |
 | Rename board | F2 |
+| Show keyboard shortcuts | ? |
 | Deselect / close overlay / cancel move | Escape |
 
 ## Your files
@@ -124,4 +140,4 @@ python3 scripts/smoke_x11.py
 
 The library tests cover camera geometry, animated zoom anchoring, percentage parsing, extreme scales, adaptive grid density, undo history, file ownership, persistence, corruption handling, and concurrent access. Build the desktop binary before running the Linux smoke test (`cargo build --locked`). It drives a real GPUI window in an isolated X server: board creation and renaming, OS file drops, clipboard images, movement, resizing, pan, pointer-anchored zoom, custom percentages, extreme zoom rendering, fit selection, keyboard shortcuts, duplicate/delete/undo, and reopening the saved library. Install its additional dependencies on Ubuntu/Debian with `sudo apt install xvfb xdotool python3-xlib python3-pil mesa-vulkan-drivers`, then run it using `/usr/bin/python3 scripts/smoke_x11.py`.
 
-`src/model.rs` owns board state, camera geometry, and undo/redo. `src/navigation.rs` owns smooth camera transitions, zoom steps, and scale formatting. `src/macos_gestures.rs` bridges native AppKit pinch gestures. `src/canvas_image.rs` keeps image and selection rendering in viewport coordinates at extreme magnification. `src/storage.rs` owns validation, image import, and atomic persistence. `src/app.rs` implements the GPUI interface and background import tasks. `src/input.rs` provides a native text field with clipboard, selection, and IME support, adapted from GPUI's Apache-licensed input example.
+`src/model.rs` owns board state, camera geometry, and undo/redo. `src/navigation.rs` owns smooth camera transitions, zoom steps, and scale formatting. `src/canvas_image.rs` keeps image and selection rendering in viewport coordinates at extreme magnification. `src/storage.rs` owns validation, image import, and atomic persistence on desktop; `src/web.rs` provides IndexedDB storage and browser events. `src/store.rs` and `src/import.rs` choose between them. `src/app.rs` and `src/app/chrome.rs` implement the GPUI interface, and `src/theme.rs` holds its colours and glass surfaces. `src/input.rs` provides a native text field with clipboard, selection, and IME support, adapted from GPUI's Apache-licensed input example.
