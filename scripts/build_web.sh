@@ -21,7 +21,7 @@ cargo build --locked --profile web --target wasm32-unknown-unknown
 pkg=web/src/pkg
 rm -rf "$pkg"
 wasm-bindgen --target web --no-typescript --out-dir "$pkg" \
-  target/wasm32-unknown-unknown/web/magpie.wasm
+  "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/web/magpie.wasm"
 if command -v wasm-opt >/dev/null; then
   wasm-opt -Oz --all-features "$pkg/magpie_bg.wasm" -o "$pkg/magpie_bg.wasm"
 fi

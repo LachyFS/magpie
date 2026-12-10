@@ -96,6 +96,9 @@ pub struct Magpie {
     motion: Option<(Instant, CameraTransition)>,
     importing: bool,
     save_task: Option<Task<()>>,
+    /// Changes made while a browser save window is open, written when it ends.
+    #[cfg(target_family = "wasm")]
+    save_pending: bool,
     toast: Option<Toast>,
     toast_task: Option<Task<()>>,
     toasts: usize,
@@ -124,6 +127,15 @@ impl Magpie {
             async {}
         })
         .detach();
+        // Browser tabs don't quit the app: they close, often inside the save debounce.
+        #[cfg(target_family = "wasm")]
+        {
+            let view = cx.weak_entity();
+            let mut app = cx.to_async();
+            crate::web::on_page_hide(move || {
+                let _ = view.update(&mut app, |this, _| this.store.save(&this.library));
+            });
+        }
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             view.update(cx, |this, cx| this.prepare_close(cx))
@@ -151,6 +163,8 @@ impl Magpie {
             motion: None,
             importing: false,
             save_task: None,
+            #[cfg(target_family = "wasm")]
+            save_pending: false,
             toast: None,
             toast_task: None,
             toasts: 0,
@@ -237,20 +251,42 @@ impl Magpie {
         cx.notify();
     }
 
+    /// Saves after a short pause, so pans and zooms don't write every frame.
+    /// A browser tab can close without warning, and a write that starts while
+    /// the page unloads may never land. There, the first change is written at
+    /// once and any that follow are written together when the pause ends.
     fn save(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_family = "wasm")]
+        {
+            if self.save_task.is_some() {
+                self.save_pending = true;
+                return;
+            }
+            self.write_library(cx);
+        }
         self.save_task = Some(cx.spawn(async |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let result = this.store.save(&this.library);
-                if let Err(error) = result {
-                    this.toast(format!("Couldn't save: {error}"), cx);
-                    cx.notify();
+                #[cfg(target_family = "wasm")]
+                {
+                    this.save_task = None;
+                    if std::mem::take(&mut this.save_pending) {
+                        this.save(cx);
+                    }
                 }
+                #[cfg(not(target_family = "wasm"))]
+                this.write_library(cx);
             });
         }));
         cx.notify();
+    }
+
+    fn write_library(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.save(&self.library) {
+            self.toast(format!("Couldn't save: {error}"), cx);
+        }
     }
 
     fn checkpoint(&mut self) {
@@ -963,12 +999,20 @@ impl Magpie {
                 }
             }
         }
+        // A click that moved nothing has nothing to save.
+        let changed = match &self.gesture {
+            Some(Gesture::Pan { camera, .. }) => *camera != self.library.board().camera,
+            _ => self
+                .before_gesture
+                .as_ref()
+                .is_some_and(|before| *before != self.library),
+        };
         if let Some(before) = self.before_gesture.take()
             && before != self.library
         {
             self.history.checkpoint(&before);
         }
-        if self.gesture.take().is_some() {
+        if self.gesture.take().is_some() && changed {
             self.save(cx);
         }
     }

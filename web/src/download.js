@@ -9,6 +9,15 @@ const PLATFORMS = {
   windows: { label: "Download for Windows", asset: "windows-x86_64.zip", note: "Windows 10 or 11, x64" },
   linux: { label: "Download for Linux", asset: "linux-x86_64.deb", note: "Debian package" },
 };
+const INTEL_MAC = { ...PLATFORMS.mac, asset: "macos-x86_64.dmg", note: "Intel" };
+
+// Every Mac browser reports an Intel user agent. Chromium can say otherwise
+// through client hints; elsewhere, Apple Silicon is the likelier guess and the
+// other build stays one click away.
+const architecture = navigator.userAgentData
+  ?.getHighEntropyValues(["architecture"])
+  .then((values) => values.architecture)
+  .catch(() => undefined);
 
 function detect() {
   const platform = navigator.userAgentData?.platform ?? navigator.platform ?? "";
@@ -26,7 +35,7 @@ function megabytes(bytes) {
   return `${(bytes / 1_000_000).toFixed(bytes < 10_000_000 ? 1 : 0)} MB`;
 }
 
-function setup(release) {
+async function setup(release) {
   const assets = new Map();
   for (const asset of release?.assets ?? []) {
     const suffix = asset.name.replace(/^magpie-[^-]+-/, "");
@@ -42,7 +51,8 @@ function setup(release) {
   const os = detect();
   const primary = document.getElementById("primary");
   const meta = document.getElementById("primary-meta");
-  const choice = PLATFORMS[os];
+  const intel = os === "mac" && (await architecture) === "x86";
+  const choice = intel ? INTEL_MAC : PLATFORMS[os];
   if (!choice) return;
   document.querySelector(`.platform[data-os="${os}"]`)?.classList.add("current");
   const asset = assets.get(choice.asset);
@@ -52,10 +62,11 @@ function setup(release) {
   const parts = [release?.tag_name, choice.note, asset && megabytes(asset.size)].filter(Boolean);
   meta.replaceChildren(parts.join(" · "));
   if (os === "mac") {
-    const intel = document.createElement("a");
-    intel.href = assets.get("macos-x86_64.dmg")?.browser_download_url ?? RELEASES;
-    intel.textContent = "Intel Mac";
-    meta.append(" · ", intel);
+    const other = document.createElement("a");
+    const asset = intel ? "macos-aarch64.dmg" : "macos-x86_64.dmg";
+    other.href = assets.get(asset)?.browser_download_url ?? RELEASES;
+    other.textContent = intel ? "Apple Silicon" : "Intel Mac";
+    meta.append(" · ", other);
   }
 }
 

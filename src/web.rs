@@ -4,7 +4,7 @@
 //! against two tabs overwriting the same library.
 use futures::channel::mpsc;
 use gpui::{Image, ImageFormat};
-use js_sys::{Array, Promise, Uint8Array};
+use js_sys::{Array, Uint8Array};
 use magpie::{
     import::{self, MAX_IMAGE_BYTES},
     model::{ImageItem, Library},
@@ -12,6 +12,7 @@ use magpie::{
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -102,30 +103,33 @@ pub fn is_mac() -> bool {
         || agent.contains("iPad")
 }
 
-/// Waits for an IndexedDB request to settle.
+/// Waits for an IndexedDB request to settle. Both handlers are dropped
+/// afterwards, so neither they nor the request's result outlive the call.
 async fn settle(request: &IdbRequest) -> anyhow::Result<JsValue> {
-    let promise = Promise::new(&mut |resolve, reject| {
-        let source = request.clone();
-        let success = Closure::once_into_js(move |_: web_sys::Event| {
-            let _ = resolve.call1(
-                &JsValue::NULL,
-                &source.result().unwrap_or(JsValue::UNDEFINED),
-            );
-        });
-        let source = request.clone();
-        let failure = Closure::once_into_js(move |_: web_sys::Event| {
-            let error = source
-                .error()
-                .ok()
-                .flatten()
-                .map(JsValue::from)
-                .unwrap_or_else(|| JsValue::from_str("IndexedDB request failed"));
-            let _ = reject.call1(&JsValue::NULL, &error);
-        });
-        request.set_onsuccess(Some(success.unchecked_ref()));
-        request.set_onerror(Some(failure.unchecked_ref()));
-    });
-    JsFuture::from(promise).await.map_err(js_error)
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    let sender = Rc::new(Cell::new(Some(sender)));
+    let handler = |succeeded: bool| {
+        let sender = sender.clone();
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            if let Some(sender) = sender.take() {
+                let _ = sender.send(succeeded);
+            }
+        })
+    };
+    let (success, failure) = (handler(true), handler(false));
+    request.set_onsuccess(Some(success.as_ref().unchecked_ref()));
+    request.set_onerror(Some(failure.as_ref().unchecked_ref()));
+    let succeeded = receiver.await.unwrap_or(false);
+    request.set_onsuccess(None);
+    request.set_onerror(None);
+    if succeeded {
+        request.result().map_err(js_error)
+    } else {
+        Err(match request.error() {
+            Ok(Some(error)) => js_error(error.into()),
+            _ => anyhow::anyhow!("IndexedDB request failed"),
+        })
+    }
 }
 
 async fn open_database() -> anyhow::Result<IdbDatabase> {
@@ -151,48 +155,65 @@ async fn open_database() -> anyhow::Result<IdbDatabase> {
     Ok(settle(&request).await?.unchecked_into())
 }
 
-async fn read_all(
-    database: &IdbDatabase,
-) -> anyhow::Result<(Option<String>, Vec<(String, Vec<u8>)>)> {
+/// Reads one stored value in its own transaction; `undefined` when absent.
+async fn get(database: &IdbDatabase, key: &str) -> anyhow::Result<JsValue> {
     let store = database
         .transaction_with_str(FILES)
         .and_then(|transaction| transaction.object_store(FILES))
         .map_err(js_error)?;
-    let keys = Array::from(&settle(&store.get_all_keys().map_err(js_error)?).await?);
-    let values = Array::from(&settle(&store.get_all().map_err(js_error)?).await?);
-    let mut library = None;
-    let mut previews = Vec::new();
-    for (key, value) in keys.iter().zip(values.iter()) {
-        let Some(key) = key.as_string() else {
+    settle(&store.get(&JsValue::from_str(key)).map_err(js_error)?).await
+}
+
+/// The saved library's JSON, if there is one.
+async fn read_library(database: &IdbDatabase) -> anyhow::Result<Option<String>> {
+    let value = get(database, LIBRARY_KEY).await?;
+    if value.is_undefined() {
+        return Ok(None);
+    }
+    // Anything else under this key isn't ours to overwrite.
+    value
+        .as_string()
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("Saved boards are in an unknown format"))
+}
+
+/// Loads the previews `library` shows. Originals are never read back, so a
+/// large collection doesn't have to fit in memory.
+async fn read_previews(database: &IdbDatabase, library: &Library) -> HashMap<String, Arc<Image>> {
+    let mut previews = HashMap::new();
+    for item in library.boards.iter().flat_map(|board| &board.images) {
+        if previews.contains_key(&item.asset) {
             continue;
-        };
-        if key == LIBRARY_KEY {
-            library = value.as_string();
-        } else if key.ends_with("-preview.png") && value.is_instance_of::<Uint8Array>() {
-            previews.push((key, value.unchecked_into::<Uint8Array>().to_vec()));
+        }
+        if let Ok(value) = get(database, &item.asset).await
+            && value.is_instance_of::<Uint8Array>()
+        {
+            let bytes = value.unchecked_into::<Uint8Array>().to_vec();
+            previews.insert(
+                item.asset.clone(),
+                Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
+            );
         }
     }
-    Ok((library, previews))
+    previews
 }
 
 fn put(key: String, value: JsValue) {
     let Some(database) = DATABASE.with(|database| database.borrow().clone()) else {
         return;
     };
+    // Queue the write before returning rather than in the spawned task, so a
+    // save made while the page unloads is already with the browser.
+    let request = database
+        .transaction_with_str_and_mode(FILES, IdbTransactionMode::Readwrite)
+        .and_then(|transaction| transaction.object_store(FILES))
+        .and_then(|store| store.put_with_key(&value, &JsValue::from_str(&key)))
+        .map_err(js_error);
     spawn_local(async move {
-        let result = async {
-            let store = database
-                .transaction_with_str_and_mode(FILES, IdbTransactionMode::Readwrite)
-                .and_then(|transaction| transaction.object_store(FILES))
-                .map_err(js_error)?;
-            settle(
-                &store
-                    .put_with_key(&value, &JsValue::from_str(&key))
-                    .map_err(js_error)?,
-            )
-            .await
-        }
-        .await;
+        let result = match request {
+            Ok(request) => settle(&request).await.map(drop),
+            Err(error) => Err(error),
+        };
         if let Err(error) = result {
             let message = error.to_string();
             web_sys::console::error_1(&format!("Couldn't save {key}: {message}").into());
@@ -242,27 +263,19 @@ pub async fn open() -> Opened {
         }
     };
     request_persistence();
-    let (library, notice) = match read_all(&database).await {
-        Ok((json, previews)) => {
-            store.previews = Arc::new(Mutex::new(
-                previews
-                    .into_iter()
-                    .map(|(key, bytes)| (key, Arc::new(Image::from_bytes(ImageFormat::Png, bytes))))
-                    .collect(),
-            ));
-            match json.map(|json| Library::from_json(json.as_bytes())) {
-                None => (Library::default(), None),
-                Some(Ok(library)) => (library, None),
-                Some(Err(error)) => {
-                    // Never overwrite a library this version can't read.
-                    store.writable.store(false, Ordering::SeqCst);
-                    (
-                        Library::default(),
-                        Some(format!("{error}. Changes in this tab won't be saved.")),
-                    )
-                }
+    let (library, notice) = match read_library(&database).await {
+        Ok(json) => match json.map(|json| Library::from_json(json.as_bytes())) {
+            None => (Library::default(), None),
+            Some(Ok(library)) => (library, None),
+            Some(Err(error)) => {
+                // Never overwrite a library this version can't read.
+                store.writable.store(false, Ordering::SeqCst);
+                (
+                    Library::default(),
+                    Some(format!("{error}. Changes in this tab won't be saved.")),
+                )
             }
-        }
+        },
         Err(error) => {
             store.writable.store(false, Ordering::SeqCst);
             (
@@ -273,6 +286,7 @@ pub async fn open() -> Opened {
             )
         }
     };
+    store.previews = Arc::new(Mutex::new(read_previews(&database, &library).await));
     DATABASE.with(|slot| *slot.borrow_mut() = Some(database));
     start_heartbeat(store.writable.clone());
     Opened {
@@ -284,9 +298,23 @@ pub async fn open() -> Opened {
 }
 
 impl WebStore {
+    /// Whether this tab may write. Reads the shared owner record each time, so
+    /// a tab that was just replaced stops before its next heartbeat would.
+    fn owns_library(&self) -> bool {
+        if !self.writable.load(Ordering::SeqCst) {
+            return false;
+        }
+        if replaced() {
+            self.writable.store(false, Ordering::SeqCst);
+            send(WebEvent::Replaced);
+            return false;
+        }
+        true
+    }
+
     pub fn save(&self, library: &Library) -> anyhow::Result<()> {
         let json = String::from_utf8(library.to_json()?)?;
-        if self.writable.load(Ordering::SeqCst) {
+        if self.owns_library() {
             put(LIBRARY_KEY.into(), JsValue::from_str(&json));
         }
         Ok(())
@@ -295,7 +323,7 @@ impl WebStore {
     pub fn import_bytes(&self, bytes: &[u8], name: &str) -> anyhow::Result<ImageItem> {
         let prepared = import::prepare(bytes, name)?;
         let item = prepared.item;
-        if self.writable.load(Ordering::SeqCst) {
+        if self.owns_library() {
             put(item.original.clone(), Uint8Array::from(bytes).into());
             put(
                 item.asset.clone(),
@@ -337,13 +365,18 @@ fn owner() -> Option<(String, f64)> {
     Some((id.to_owned(), time.parse().ok()?))
 }
 
+/// Whether another tab holds the library and is still alive.
+fn replaced() -> bool {
+    let me = TAB_ID.with(Clone::clone);
+    owner().is_some_and(|(id, time)| id != me && now() - time < OWNER_TIMEOUT_MS)
+}
+
 /// Claims the library for this tab unless another tab is active, or `force`.
 pub fn claim_tab(force: bool) -> bool {
-    let me = TAB_ID.with(Clone::clone);
-    let taken = owner().is_some_and(|(id, time)| id != me && now() - time < OWNER_TIMEOUT_MS);
-    if taken && !force {
+    if replaced() && !force {
         return false;
     }
+    let me = TAB_ID.with(Clone::clone);
     if let Ok(Some(storage)) = browser().local_storage() {
         let _ = storage.set_item(OWNER_KEY, &format!("{me} {}", now()));
     }
@@ -351,19 +384,15 @@ pub fn claim_tab(force: bool) -> bool {
 }
 
 fn start_heartbeat(writable: Arc<AtomicBool>) {
-    let me = TAB_ID.with(Clone::clone);
     let tick = Closure::<dyn FnMut()>::new(move || {
         if !writable.load(Ordering::SeqCst) {
             return;
         }
-        match owner() {
-            Some((id, time)) if id != me && now() - time < OWNER_TIMEOUT_MS => {
-                writable.store(false, Ordering::SeqCst);
-                send(WebEvent::Replaced);
-            }
-            _ => {
-                claim_tab(true);
-            }
+        if replaced() {
+            writable.store(false, Ordering::SeqCst);
+            send(WebEvent::Replaced);
+        } else {
+            claim_tab(true);
         }
     });
     let _ = browser().set_interval_with_callback_and_timeout_and_arguments_0(
@@ -385,6 +414,24 @@ fn start_heartbeat(writable: Arc<AtomicBool>) {
     let _ =
         browser().add_event_listener_with_callback("pagehide", release.as_ref().unchecked_ref());
     release.forget();
+}
+
+/// Calls `flush` when the tab is hidden or the page goes away, so a change
+/// still waiting on the save debounce is written before the tab can close.
+pub fn on_page_hide(flush: impl FnMut() + 'static) {
+    let flush = Rc::new(RefCell::new(flush));
+    let on_hide = flush.clone();
+    listen(browser().as_ref(), "pagehide", move |_| {
+        (on_hide.borrow_mut())()
+    });
+    listen(browser().as_ref(), "visibilitychange", move |_| {
+        let hidden = browser().document().is_some_and(|document| {
+            document.visibility_state() == web_sys::VisibilityState::Hidden
+        });
+        if hidden {
+            (flush.borrow_mut())();
+        }
+    });
 }
 
 /// Takes the library over from another tab and reloads its latest saved state.
