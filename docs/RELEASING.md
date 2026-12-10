@@ -52,10 +52,12 @@ Use a current graphics driver. Older Mesa 23.x software Vulkan drivers can produ
 
 CI builds the browser version on every change with `.github/workflows/web.yml`. It runs Clippy for `wasm32-unknown-unknown`, installs the `wasm-bindgen` CLI at the version in `Cargo.lock`, and runs `scripts/build_web.sh`. The result is uploaded as the `magpie-web` artifact: the app at the root and the download page at `download/`.
 
-The site is not deployed automatically. To publish it on GitHub Pages:
+GitHub Pages is not deployed automatically. To publish the site there:
 
 1. In the repository settings, open **Pages** and set the source to **GitHub Actions**. This only needs to happen once.
 2. Run the **Deploy site** workflow (`.github/workflows/pages.yml`) from the Actions tab, usually after publishing a release.
+
+To host it on Vercel instead, import the repository and set the project's **Root Directory** to `web`. Vercel then deploys every push. `web/vercel.json` runs `scripts/vercel_build.sh`, which installs the toolchain from `rust-toolchain.toml` and the `wasm-bindgen` CLI before calling `build_web.sh`, because Vercel's build image has no Rust. Each deploy compiles Magpie from scratch, so it takes several minutes.
 
 The download page reads the latest release from the GitHub API in the visitor's browser and links each platform to its asset. If the API is unreachable, the buttons fall back to the latest release page, so a deploy never needs a new release first.
 

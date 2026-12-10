@@ -65,7 +65,7 @@ Build the site with:
 python3 -m http.server --directory dist/web
 ```
 
-The script compiles the `wasm32-unknown-unknown` target, generates bindings, and bundles `web/` with Vite. It needs Node 20.19 or later and the `wasm-bindgen` CLI at the version in `Cargo.lock`; if that CLI is missing, the script prints the install command. `dist/web/` is a static site: the app at the root and the download page at `download/`. Any static host works; the **Deploy site** workflow publishes it to GitHub Pages.
+The script compiles the `wasm32-unknown-unknown` target, generates bindings, and bundles `web/` with Vite. It needs Node 20.19 or later and the `wasm-bindgen` CLI at the version in `Cargo.lock`; if that CLI is missing, the script prints the install command. `dist/web/` is a static site: the app at the root and the download page at `download/`. Any static host works; the **Deploy site** workflow publishes it to GitHub Pages, and Vercel builds it from `web/vercel.json` (see [Releasing](docs/RELEASING.md)).
 
 ## Build from source
 
