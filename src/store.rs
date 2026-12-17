@@ -1,6 +1,7 @@
 //! The app's view of persistence. Desktop builds use the locked folder in
 //! `magpie::storage`; the browser build keeps the same files in IndexedDB.
 use gpui::{App, ImageSource, RenderImage, Window};
+use magpie::import::Kind;
 use magpie::model::{ImageItem, Library};
 use std::sync::Arc;
 
@@ -30,8 +31,8 @@ impl Store {
     }
 
     /// Decodes and keeps a copy of `bytes`. Safe to call off the main thread.
-    pub fn import_bytes(&self, bytes: &[u8], name: &str) -> anyhow::Result<ImageItem> {
-        self.0.import_bytes(bytes, name)
+    pub fn import_bytes(&self, bytes: &[u8], name: &str, kind: Kind) -> anyhow::Result<ImageItem> {
+        self.0.import_bytes(bytes, name, kind)
     }
 
     #[cfg(not(target_family = "wasm"))]

@@ -68,11 +68,11 @@ impl Storage {
         );
         let bytes = fs::read(path)?;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        self.import_bytes(&bytes, &name)
+        self.import_bytes(&bytes, &name, import::Kind::Image)
     }
 
-    pub fn import_bytes(&self, bytes: &[u8], name: &str) -> Result<ImageItem> {
-        let prepared = import::prepare(bytes, name)?;
+    pub fn import_bytes(&self, bytes: &[u8], name: &str, kind: import::Kind) -> Result<ImageItem> {
+        let prepared = import::prepare(bytes, name, kind)?;
         fs::write(self.asset(&prepared.item.original), bytes)?;
         fs::write(self.asset(&prepared.item.asset), &prepared.preview_png)?;
         Ok(prepared.item)
@@ -126,13 +126,19 @@ mod tests {
     fn invalid_images_and_escaping_paths_are_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let store = Storage::open(Some(dir.path().into())).unwrap();
-        assert!(store.import_bytes(b"not an image", "no.txt").is_err());
+        assert!(
+            store
+                .import_bytes(b"not an image", "no.txt", import::Kind::Image)
+                .is_err()
+        );
         let mut library = Library::default();
         let mut bytes = Cursor::new(Vec::new());
         image::RgbaImage::new(2, 2)
             .write_to(&mut bytes, image::ImageFormat::Png)
             .unwrap();
-        let mut item = store.import_bytes(bytes.get_ref(), "test.png").unwrap();
+        let mut item = store
+            .import_bytes(bytes.get_ref(), "test.png", import::Kind::Image)
+            .unwrap();
         item.asset = "../outside.png".into();
         library.board_mut().images.push(item);
         assert!(store.save(&library).is_err());
