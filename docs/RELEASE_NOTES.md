@@ -1,6 +1,7 @@
 Collect what catches your eye. Magpie is a native mood board built with Rust and GPUI, and it now runs in the browser too.
 
 - **Browser version.** The same app compiles to WebAssembly on GPUI 0.3's web platform. Boards and images are stored in the browser's IndexedDB. Images arrive through the file picker, drag and drop, or paste.
+- **Website captures.** Paste a link, or press L, to add a screenshot of the whole page. The desktop app captures pages with an installed Chrome, Edge, Brave, or Chromium, hidden and with a fresh profile. The browser version asks the site's capture function, which runs on Vercel.
 - **Download page.** A new page shows the app at work and picks the right download for your system. The browser version links to it from the sidebar.
 - **Refined interface.** Quieter glass panels with tighter shadows, the bundled Inter typeface, and a full icon set. Menus and the shortcuts panel are nearly opaque, so they stay legible over photos.
 - **Boards sidebar.** Collapse it from its header or with Ctrl/Cmd+B. Every board has a **⋯** menu (also on right-click) to rename or delete it, and names can be edited in place.

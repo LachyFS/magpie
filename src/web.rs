@@ -1,11 +1,13 @@
 //! Browser integration. GPUI's web platform draws the canvas and routes input;
 //! this module supplies what a mood board also needs in a tab: IndexedDB
-//! persistence, image files from drops, pastes and the file picker, and a guard
-//! against two tabs overwriting the same library.
+//! persistence, image files from drops, pastes and the file picker, website
+//! captures from the site's endpoint, and a guard against two tabs
+//! overwriting the same library.
 use futures::channel::mpsc;
 use gpui::{Image, ImageFormat};
 use js_sys::{Array, Uint8Array};
 use magpie::{
+    capture::{self, Page},
     import::{self, MAX_IMAGE_BYTES},
     model::{ImageItem, Library},
 };
@@ -42,6 +44,8 @@ pub enum WebEvent {
         files: Vec<(String, Result<Vec<u8>, String>)>,
         origin: Origin,
     },
+    /// A web address was pasted. Pasted images take precedence.
+    Link(String),
     DragHover(bool),
     SaveFailed(String),
     /// Another tab took over this library. This tab stops writing.
@@ -348,8 +352,13 @@ impl WebStore {
         Ok(())
     }
 
-    pub fn import_bytes(&self, bytes: &[u8], name: &str) -> anyhow::Result<ImageItem> {
-        let prepared = import::prepare(bytes, name)?;
+    pub fn import_bytes(
+        &self,
+        bytes: &[u8],
+        name: &str,
+        kind: import::Kind,
+    ) -> anyhow::Result<ImageItem> {
+        let prepared = import::prepare(bytes, name, kind)?;
         let item = prepared.item;
         if self.owns_library() {
             put(item.original.clone(), Uint8Array::from(bytes).into());
@@ -640,15 +649,100 @@ pub fn install_listeners() {
     });
     listen(target, "paste", |event| {
         let event: &web_sys::ClipboardEvent = event.unchecked_ref();
-        let files = file_list(event.clipboard_data().and_then(|data| data.files()))
+        let Some(data) = event.clipboard_data() else {
+            return;
+        };
+        let files = file_list(data.files())
             .into_iter()
             .filter(|file| file.type_().starts_with("image/"))
             .collect::<Vec<_>>();
         if !files.is_empty() {
             event.prevent_default();
             read_files(files, Origin::Paste);
+        } else if let Some(link) = data
+            .get_data("text/plain")
+            .ok()
+            .and_then(|text| capture::parse_link(&text, false))
+        {
+            // Not prevented: if a text field has focus, GPUI pastes into it.
+            send(WebEvent::Link(link));
         }
     });
+}
+
+/// Stops a capture's request.
+#[derive(Clone)]
+pub struct Abort(Option<web_sys::AbortController>);
+
+impl Default for Abort {
+    fn default() -> Self {
+        Self(web_sys::AbortController::new().ok())
+    }
+}
+
+impl Abort {
+    pub fn cancel(&self) {
+        if let Some(controller) = &self.0 {
+            controller.abort();
+        }
+    }
+}
+
+/// Captures `link` with the capture endpoint that ships beside the app
+/// (`web/api/screenshot.js`), relative to the app's URL like the download page.
+pub async fn capture(link: &str, abort: &Abort) -> anyhow::Result<Page> {
+    let site = capture::site(link);
+    let endpoint = format!(
+        "api/screenshot?url={}",
+        String::from(js_sys::encode_uri_component(link))
+    );
+    let init = web_sys::RequestInit::new();
+    if let Some(controller) = &abort.0 {
+        init.set_signal(Some(&controller.signal()));
+    }
+    let response: web_sys::Response =
+        JsFuture::from(browser().fetch_with_str_and_init(&endpoint, &init))
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("Couldn't reach Magpie's capture service. Check your connection.")
+            })?
+            .unchecked_into();
+    let header = |name: &str| response.headers().get(name).ok().flatten();
+    // The endpoint marks its own replies; a static host's 404 page isn't one.
+    let from_endpoint = header("x-magpie-capture").is_some();
+    let is_image = header("content-type").is_some_and(|kind| kind.starts_with("image/"));
+    if !response.ok() || !from_endpoint || !is_image {
+        let status = response.status();
+        let text = match response.text() {
+            Ok(text) => JsFuture::from(text)
+                .await
+                .ok()
+                .and_then(|text| text.as_string()),
+            Err(_) => None,
+        };
+        let message = text
+            .map(|text| text.trim().chars().take(240).collect::<String>())
+            .filter(|text| from_endpoint && !text.is_empty());
+        anyhow::bail!(match message {
+            Some(message) => message,
+            None if !from_endpoint && matches!(status, 200 | 404 | 405 | 501) => {
+                "Website capture isn't available on this host. The desktop app can capture sites."
+                    .into()
+            }
+            None => format!("Couldn't capture {site} (error {status})"),
+        });
+    }
+    let title = header("x-magpie-title")
+        .and_then(|title| js_sys::decode_uri_component(&title).ok())
+        .map(String::from)
+        .unwrap_or_default();
+    let buffer = JsFuture::from(response.array_buffer().map_err(js_error)?)
+        .await
+        .map_err(js_error)?;
+    Ok(Page {
+        image: Uint8Array::new(&buffer).to_vec(),
+        title,
+    })
 }
 
 /// Removes the HTML loading screen once GPUI has taken over the page.

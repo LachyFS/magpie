@@ -478,6 +478,16 @@ impl Magpie {
                             .tooltip(Tooltip::view("Add images", Some("cmd O")))
                             .on_click(cx.listener(|this, _, _, cx| this.choose_images(cx))),
                     )
+                    .child(
+                        self.tool(
+                            "capture-website",
+                            "icons/globe.svg",
+                            self.link_input.is_some(),
+                            "Capture a website",
+                            "L",
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_link(window, cx))),
+                    )
                     .child(theme::divider_vertical())
                     .child(
                         self.tool(
@@ -684,6 +694,147 @@ impl Magpie {
             )
     }
 
+    /// The "Capture a website" field, above the toolbar.
+    pub(super) fn link_menu(
+        &self,
+        input: Entity<TextInput>,
+        progress: f64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let note = if cfg!(target_family = "wasm") {
+            "Saves the whole page as an image. Magpie's server opens the page to capture it."
+        } else {
+            "Saves the whole page as an image, using Chrome, Edge, Brave, or Chromium on this computer."
+        };
+        div()
+            .absolute()
+            .bottom(px(68.))
+            .left(pixels(SIDEBAR_SPACE * progress))
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                theme::popover(14.)
+                    .w(px(380.))
+                    .p(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .with_animation(
+                        "link-menu-in",
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                        |menu, t| menu.opacity(t).mt(px(6. * (1. - t))),
+                    )
+                    .child(
+                        div()
+                            .p(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .rounded(px(9.))
+                                    .bg(hsla(0., 0., 0., 0.22))
+                                    .border_1()
+                                    .border_color(if self.link_error {
+                                        rgb(theme::DANGER).into()
+                                    } else {
+                                        Hsla::from(rgb(ACCENT)).opacity(0.7)
+                                    })
+                                    .child(icon("icons/globe.svg", rgb(FAINT)).size(px(14.)))
+                                    .child(div().flex_1().min_w_0().child(input)),
+                            )
+                            .child(
+                                theme::primary_button("submit-link", "Capture")
+                                    .h(px(32.))
+                                    .px(px(12.))
+                                    .text_size(px(12.5))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_link(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .pt(px(2.))
+                            .pb(px(6.))
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(if self.link_error {
+                                rgb(theme::DANGER)
+                            } else {
+                                rgb(FAINT)
+                            })
+                            .child(if self.link_error {
+                                "Enter a web address, like example.com."
+                            } else {
+                                note
+                            }),
+                    ),
+            )
+    }
+
+    /// Progress for a website capture, with a way to stop it.
+    pub(super) fn capture_status(
+        &self,
+        capture: &Capture,
+        progress: f64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .absolute()
+            .bottom(px(70.))
+            .left(pixels(SIDEBAR_SPACE * progress))
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                glass(12.)
+                    .id("capture-status")
+                    .h(px(38.))
+                    .pl(px(12.))
+                    .pr(px(4.))
+                    .max_w(px(640.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .text_size(px(12.5))
+                    .text_color(rgb(TEXT))
+                    .child(icon("icons/loader.svg", rgb(ACCENT)).with_animation(
+                        "capture-spinner",
+                        Animation::new(Duration::from_millis(900)).repeat(),
+                        |spinner, t| {
+                            spinner.with_transformation(Transformation::rotate(percentage(t)))
+                        },
+                    ))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(format!("Capturing {}…", capture.site)),
+                    )
+                    .child(
+                        theme::text_button("cancel-capture", "Cancel")
+                            .h(px(30.))
+                            .text_color(rgb(MUTED))
+                            .hover(|s| s.bg(veil(0.06)).text_color(rgb(TEXT)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_capture();
+                                this.toast("Capture cancelled", cx);
+                            })),
+                    ),
+            )
+    }
+
     pub(super) fn empty(&self, progress: f64, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .absolute()
@@ -726,7 +877,7 @@ impl Magpie {
                             .mt(px(8.))
                             .text_size(px(13.))
                             .text_color(rgb(MUTED))
-                            .child("Drop images anywhere, or paste one from your clipboard."),
+                            .child("Drop images anywhere, or paste an image or a website link."),
                     )
                     .child(
                         div()
@@ -770,7 +921,8 @@ impl Magpie {
                 "Images",
                 &[
                     ("Add images", "cmd O"),
-                    ("Paste image", "cmd V"),
+                    ("Capture a website", "L"),
+                    ("Paste image or link", "cmd V"),
                     ("Select all", "cmd A"),
                     ("Duplicate", "cmd D"),
                     ("Remove", "⌫"),
@@ -831,9 +983,11 @@ impl Magpie {
         progress: f64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // Above a capture's progress, when there is one.
+        let bottom = if self.capture.is_some() { 116. } else { 70. };
         div()
             .absolute()
-            .bottom(px(70.))
+            .bottom(px(bottom))
             .left(pixels(SIDEBAR_SPACE * progress))
             .right_0()
             .flex()
@@ -959,6 +1113,7 @@ impl Magpie {
                     .tooltip(Tooltip::view("Keyboard shortcuts", Some("?")))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.zoom_input = None;
+                        this.link_input = None;
                         this.focus.focus(window, cx);
                         this.help_open = !this.help_open;
                         cx.notify();

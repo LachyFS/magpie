@@ -3,7 +3,7 @@
 # ready for any static host.
 #
 # Needs the wasm32-unknown-unknown target (rustup target add wasm32-unknown-unknown),
-# Node.js 20.19+, and the wasm-bindgen CLI at the version pinned in Cargo.lock:
+# an LTS release of Node.js, 22.17+, and the wasm-bindgen CLI at the version pinned in Cargo.lock:
 #   cargo install wasm-bindgen-cli --locked --version <version>
 # wasm-opt from Binaryen is used when it is on PATH.
 set -euo pipefail

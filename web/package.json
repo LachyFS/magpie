@@ -12,6 +12,10 @@
     "vite": "8.4.0"
   },
   "engines": {
-    "node": ">=20.19"
+    "node": "^22.17.0 || ^24.0.0 || >=26.0.0"
+  },
+  "dependencies": {
+    "@sparticuz/chromium": "158.0.1",
+    "puppeteer-core": "26.0.0"
   }
 }

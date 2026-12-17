@@ -58,6 +58,8 @@ The same app compiles to WebAssembly with GPUI's web platform. It renders with W
 
 Images arrive through the file picker, drag and drop, or paste. A **Get the desktop app** link in the sidebar opens the download page in a new tab.
 
+Website captures work in the browser too, with help from a server: a tab can't read another site's pixels, so the app asks the site's `api/screenshot` function ([`web/api/screenshot.js`](web/api/screenshot.js)) to render the page with headless Chromium. Vercel runs that function; a purely static host such as GitHub Pages or `python3 -m http.server` can't, and there the app says capture isn't available. `npm run preview --prefix web` serves the built site together with the function, using your installed Chrome (set `CHROME_PATH` to choose another).
+
 Build the site with:
 
 ```sh
@@ -65,7 +67,7 @@ Build the site with:
 python3 -m http.server --directory dist/web
 ```
 
-The script compiles the `wasm32-unknown-unknown` target, generates bindings, and bundles `web/` with Vite. It needs Node 20.19 or later and the `wasm-bindgen` CLI at the version in `Cargo.lock`; if that CLI is missing, the script prints the install command. `dist/web/` is a static site: the app at the root and the download page at `download/`. Any static host works; the **Deploy site** workflow publishes it to GitHub Pages, and Vercel builds it from `web/vercel.json` (see [Releasing](docs/RELEASING.md)).
+The script compiles the `wasm32-unknown-unknown` target, generates bindings, and bundles `web/` with Vite. It needs an LTS release of Node, 22.17 or later and the `wasm-bindgen` CLI at the version in `Cargo.lock`; if that CLI is missing, the script prints the install command. `dist/web/` is a static site: the app at the root and the download page at `download/`. Any static host works; the **Deploy site** workflow publishes it to GitHub Pages, and Vercel builds it from `web/vercel.json` (see [Releasing](docs/RELEASING.md)).
 
 ## Build from source
 
@@ -92,6 +94,7 @@ For an optimized local build, use `cargo build --release --locked` and run `targ
 ## Using the canvas
 
 - Drop one or several image files anywhere, press **Ctrl/Cmd+O**, or paste a copied image. Imports preserve originals and create bounded previews in the background.
+- Paste a website link, or press **L** (the globe button) and type an address, to add a screenshot of the whole page. Pages are laid out 1280 px wide and captured up to 12,000 px long. The desktop app uses Google Chrome, Microsoft Edge, Brave, or Chromium if one is installed, running it hidden with a fresh profile, so your own logins and cookies are never used; set `MAGPIE_BROWSER` to the executable of another Chromium-based browser. A capture takes a few seconds and can be cancelled.
 - Drag an image to move it. Select one image and drag its bottom-right handle to resize while preserving its aspect ratio.
 - Drag empty space to pan. Hold Space to pan from anywhere. Mouse-wheel and two-finger scrolling also pan; Shift+wheel pans horizontally. Hold Ctrl/Cmd while scrolling to zoom around the pointer. On macOS, pinch the trackpad to zoom.
 - Shift-click images to select several, or Shift-drag empty space to draw a selection rectangle.
@@ -106,7 +109,8 @@ For an optimized local build, use `cargo build --release --locked` and run `targ
 | Toggle boards sidebar | Ctrl/Cmd+B |
 | New board | Ctrl/Cmd+N |
 | Import images | Ctrl/Cmd+O |
-| Paste image | Ctrl/Cmd+V |
+| Paste image or website link | Ctrl/Cmd+V |
+| Capture a website | L |
 | Select all | Ctrl/Cmd+A |
 | Duplicate selection | Ctrl/Cmd+D |
 | Delete selection | Delete / Backspace |
@@ -122,11 +126,11 @@ For an optimized local build, use `cargo build --release --locked` and run `targ
 
 ## Your files
 
-Everything stays local. Boards and camera positions save automatically to `boards.json`; originals and previews live in the adjacent `images/` directory. Source files can be moved or deleted after import. Saves use a temporary file and atomic replacement; an unreadable library causes a startup error instead of being overwritten.
+Everything stays local. (Capturing a website loads it from the internet, of course. In the browser version, the page's address is sent to the site's capture function.) Boards and camera positions save automatically to `boards.json`; originals and previews live in the adjacent `images/` directory. Source files can be moved or deleted after import. Saves use a temporary file and atomic replacement; an unreadable library causes a startup error instead of being overwritten.
 
 The default location follows the OS app-data convention (`~/.local/share/magpie` on Linux). Set `MAGPIE_DATA_DIR=/some/folder` for a separate library, or copy the entire data folder to back it up. Image assets are retained after deletion so undo never breaks; automatic cleanup is not implemented yet. Each library is locked while open, so two instances cannot overwrite one another.
 
-PNG, JPEG, WebP, GIF, BMP, and TIFF are supported. GIFs use a still preview. The initial version does not include URL imports, notes, collaboration, or board export.
+PNG, JPEG, WebP, GIF, BMP, and TIFF are supported. GIFs use a still preview. The initial version does not include notes, collaboration, or board export.
 
 ## Development
 
@@ -134,6 +138,8 @@ PNG, JPEG, WebP, GIF, BMP, and TIFF are supported. GIFs use a still preview. The
 cargo fmt --check
 cargo check --locked
 cargo test --no-default-features --lib --locked
+# Captures a real page with an installed browser (MAGPIE_CAPTURE_URL picks the page):
+cargo test --no-default-features --lib --locked -- --ignored captures_a_live_page
 cargo clippy --all-targets --locked -- -D warnings
 python3 scripts/smoke_x11.py
 ```

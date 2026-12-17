@@ -7,6 +7,7 @@ use crate::{
     },
 };
 use gpui::{prelude::*, *};
+use magpie::import::Kind;
 use magpie::model::{Camera, History, ImageItem, Library};
 use magpie::navigation::{CameraTransition, format_zoom, grid_spacing, parse_zoom, step_zoom};
 use std::{collections::HashSet, path::PathBuf, time::Duration};
@@ -75,6 +76,18 @@ struct Toast {
     undo: bool,
 }
 
+#[cfg(not(target_family = "wasm"))]
+type CaptureCancel = magpie::capture::Cancel;
+#[cfg(target_family = "wasm")]
+type CaptureCancel = crate::web::Abort;
+
+/// A website on its way to the board.
+struct Capture {
+    id: usize,
+    site: SharedString,
+    cancel: CaptureCancel,
+}
+
 pub struct Magpie {
     store: Store,
     library: Library,
@@ -93,6 +106,11 @@ pub struct Magpie {
     board_menu: Option<BoardMenu>,
     zoom_input: Option<Entity<TextInput>>,
     zoom_error: bool,
+    /// The "Capture a website" field, while it's open.
+    link_input: Option<Entity<TextInput>>,
+    link_error: bool,
+    capture: Option<Capture>,
+    captures: usize,
     motion: Option<(Instant, CameraTransition)>,
     importing: bool,
     save_task: Option<Task<()>>,
@@ -118,6 +136,8 @@ impl Magpie {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         cx.on_app_quit(|this, _| {
+            // A capture's browser would otherwise outlive the app.
+            this.cancel_capture();
             if let Err(error) = this.store.save(&this.library) {
                 log::error!("Couldn't save boards: {error:#}");
             }
@@ -161,6 +181,10 @@ impl Magpie {
             board_menu: None,
             zoom_input: None,
             zoom_error: false,
+            link_input: None,
+            link_error: false,
+            capture: None,
+            captures: 0,
             motion: None,
             importing: false,
             save_task: None,
@@ -184,9 +208,7 @@ impl Magpie {
             while let Some(event) = events.next().await {
                 let alive = this.update(cx, |this, cx| match event {
                     WebEvent::Files { files, origin } => {
-                        if origin == Origin::Paste
-                            && (this.rename.is_some() || this.zoom_input.is_some())
-                        {
+                        if origin == Origin::Paste && this.editing_text() {
                             return;
                         }
                         let position = match origin {
@@ -194,6 +216,12 @@ impl Magpie {
                             Origin::Paste | Origin::Picker => this.import_anchor(),
                         };
                         this.import_files(files, position, cx);
+                    }
+                    // A link pasted into a text field belongs to the field.
+                    WebEvent::Link(link) => {
+                        if !this.editing_text() {
+                            this.capture_link(link, cx);
+                        }
                     }
                     WebEvent::DragHover(hover) => {
                         this.drop_hover = hover;
@@ -217,6 +245,7 @@ impl Magpie {
             self.toast("Finishing your import. Close again in a moment.", cx);
             return false;
         }
+        self.cancel_capture();
         match self.store.save(&self.library) {
             Ok(()) => true,
             Err(error) => {
@@ -295,10 +324,16 @@ impl Magpie {
         self.finish_gesture(cx);
         self.motion = None;
         self.zoom_input = None;
+        self.link_input = None;
         self.rename = None;
         self.board_menu = None;
         self.help_open = false;
         self.selected.clear();
+    }
+
+    /// Whether a text field has the keyboard, so pastes belong to it.
+    fn editing_text(&self) -> bool {
+        self.rename.is_some() || self.zoom_input.is_some() || self.link_input.is_some()
     }
 
     fn new_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -351,6 +386,7 @@ impl Magpie {
     ) {
         self.switch_board(board, window, cx);
         self.zoom_input = None;
+        self.link_input = None;
         self.help_open = false;
         self.board_menu = None;
         let name = self.library.board().name.clone();
@@ -512,7 +548,7 @@ impl Magpie {
             for (name, bytes) in files {
                 match bytes
                     .map_err(anyhow::Error::msg)
-                    .and_then(|bytes| store.import_bytes(&bytes, &name))
+                    .and_then(|bytes| store.import_bytes(&bytes, &name, Kind::Image))
                 {
                     Ok(image) => images.push(image),
                     Err(error) => errors.push(format!("{name}: {error}")),
@@ -529,7 +565,7 @@ impl Magpie {
             let mut result = vec![];
             let mut errors = vec![];
             for bytes in images {
-                match store.import_bytes(&bytes, "Pasted image") {
+                match store.import_bytes(&bytes, "Pasted image", Kind::Image) {
                     Ok(image) => result.push(image),
                     Err(e) => errors.push(e.to_string()),
                 }
@@ -559,6 +595,7 @@ impl Magpie {
         cx.spawn(async move |this, cx| {
             let (images, errors) = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.importing = false;
                 this.finish_import(board, world, images, errors, cx)
             });
         })
@@ -574,36 +611,7 @@ impl Magpie {
         errors: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        self.importing = false;
-        let count = images.len();
-        if count > 0 && self.library.boards.iter().any(|b| b.id == board) {
-            self.checkpoint();
-            let active = self.library.active == board;
-            let mut images = images;
-            magpie::model::arrange(&mut images, position);
-            // Frame the new images if any of them would land under the chrome
-            // or off-screen.
-            let margin = 24.0;
-            let (left, top) = (self.canvas_left() + margin, BAR_HEIGHT + INSET + margin);
-            let (right, bottom) = (self.viewport[0] - margin, self.viewport[1] - 64.0 - margin);
-            let Some(target) = self.library.boards.iter_mut().find(|b| b.id == board) else {
-                return;
-            };
-            let camera = target.camera;
-            let visible = images.iter().all(|item| {
-                let [x0, y0] = camera.screen([item.x, item.y]);
-                let [x1, y1] = camera.screen([item.x + item.width, item.y + item.height]);
-                x0 >= left && y0 >= top && x1 <= right && y1 <= bottom
-            });
-            if active {
-                self.selected = images.iter().map(|item| item.id).collect();
-            }
-            target.images.extend(images);
-            if active && !visible {
-                self.fit(true, cx);
-            }
-            self.save(cx);
-        }
+        let count = self.place_images(board, position, images, cx);
         let noun = |n: usize| if n == 1 { "image" } else { "images" };
         if let Some(error) = errors.first() {
             self.toast(
@@ -624,26 +632,207 @@ impl Magpie {
         cx.notify();
     }
 
+    /// Adds new images to `board`, centred on `position`, selects them, and
+    /// brings them into view. Returns how many landed: none if the board is gone.
+    fn place_images(
+        &mut self,
+        board: Uuid,
+        position: [f64; 2],
+        mut images: Vec<ImageItem>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let count = images.len();
+        if count == 0 || !self.library.boards.iter().any(|b| b.id == board) {
+            return 0;
+        }
+        self.checkpoint();
+        let active = self.library.active == board;
+        magpie::model::arrange(&mut images, position);
+        // Frame the new images if any of them would land under the chrome
+        // or off-screen.
+        let margin = 24.0;
+        let (left, top) = (self.canvas_left() + margin, BAR_HEIGHT + INSET + margin);
+        let (right, bottom) = (self.viewport[0] - margin, self.viewport[1] - 64.0 - margin);
+        let Some(target) = self.library.boards.iter_mut().find(|b| b.id == board) else {
+            return 0;
+        };
+        let camera = target.camera;
+        let visible = images.iter().all(|item| {
+            let [x0, y0] = camera.screen([item.x, item.y]);
+            let [x1, y1] = camera.screen([item.x + item.width, item.y + item.height]);
+            x0 >= left && y0 >= top && x1 <= right && y1 <= bottom
+        });
+        if active {
+            self.selected = images.iter().map(|item| item.id).collect();
+        }
+        target.images.extend(images);
+        if active && !visible {
+            self.fit(true, cx);
+        }
+        self.save(cx);
+        count
+    }
+
+    /// Captures the whole page at `link` and adds it to the board that was
+    /// active when the capture started, where the view was then.
+    fn capture_link(&mut self, link: String, cx: &mut Context<Self>) {
+        if self.elsewhere {
+            return;
+        }
+        if let Some(capture) = &self.capture {
+            self.toast(format!("Still capturing {}…", capture.site), cx);
+            return;
+        }
+        self.captures += 1;
+        let id = self.captures;
+        let board = self.library.active;
+        let world = self.library.board().camera.world(self.import_anchor());
+        let cancel = CaptureCancel::default();
+        let task = self.capture_task(link.clone(), cancel.clone(), cx);
+        self.capture = Some(Capture {
+            id,
+            site: magpie::capture::site(&link).into(),
+            cancel,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_capture(id, board, world, result, cx)
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Drives a local headless browser, which blocks, so off the UI thread.
+    #[cfg(not(target_family = "wasm"))]
+    fn capture_task(
+        &self,
+        link: String,
+        cancel: CaptureCancel,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<ImageItem>> {
+        let store = self.store.clone();
+        cx.background_executor().spawn(async move {
+            let page = magpie::capture::capture(&link, &cancel)?;
+            let name = magpie::capture::image_name(&page.title, &link);
+            store.import_bytes(&page.image, &name, Kind::Page)
+        })
+    }
+
+    /// Asks the site's capture endpoint, since a tab can't read other sites.
+    #[cfg(target_family = "wasm")]
+    fn capture_task(
+        &self,
+        link: String,
+        cancel: CaptureCancel,
+        cx: &mut Context<Self>,
+    ) -> Task<anyhow::Result<ImageItem>> {
+        let store = self.store.clone();
+        cx.foreground_executor().spawn(async move {
+            let page = crate::web::capture(&link, &cancel).await?;
+            let name = magpie::capture::image_name(&page.title, &link);
+            store.import_bytes(&page.image, &name, Kind::Page)
+        })
+    }
+
+    fn finish_capture(
+        &mut self,
+        id: usize,
+        board: Uuid,
+        position: [f64; 2],
+        result: anyhow::Result<ImageItem>,
+        cx: &mut Context<Self>,
+    ) {
+        // A cancelled capture's result has nowhere to go.
+        if self.capture.as_ref().is_none_or(|capture| capture.id != id) {
+            return;
+        }
+        let Some(Capture { site, .. }) = self.capture.take() else {
+            return;
+        };
+        match result {
+            Ok(item) => {
+                if self.place_images(board, position, vec![item], cx) > 0 {
+                    self.toast(format!("Captured {site}"), cx);
+                }
+            }
+            Err(error) => self.toast(error.to_string(), cx),
+        }
+        cx.notify();
+    }
+
+    fn cancel_capture(&mut self) {
+        if let Some(capture) = self.capture.take() {
+            capture.cancel.cancel();
+        }
+    }
+
+    fn toggle_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link_input.is_some() {
+            self.close_link(window, cx);
+            return;
+        }
+        let input = cx.new(|cx| TextInput::new(String::new(), "Paste or type a web address", cx));
+        input.focus_handle(cx).focus(window, cx);
+        self.link_input = Some(input);
+        self.link_error = false;
+        self.zoom_input = None;
+        self.help_open = false;
+        self.rename = None;
+        self.board_menu = None;
+        cx.notify();
+    }
+
+    fn close_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.link_input = None;
+        self.link_error = false;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn submit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let link = self
+            .link_input
+            .as_ref()
+            .and_then(|input| magpie::capture::parse_link(&input.read(cx).content, true));
+        if let Some(link) = link {
+            self.close_link(window, cx);
+            self.capture_link(link, cx);
+        } else {
+            self.link_error = true;
+            cx.notify();
+        }
+    }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
         if self.importing {
             return;
         }
+        const HINT: &str = "Copy an image or a link, then paste it here";
         let Some(clipboard) = cx.read_from_clipboard() else {
-            self.toast("Copy an image, then paste it here", cx);
+            self.toast(HINT, cx);
             return;
         };
-        let images = clipboard
-            .into_entries()
-            .filter_map(|entry| match entry {
-                ClipboardEntry::Image(image) => Some(image.bytes.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if images.is_empty() {
-            self.toast("Copy an image, then paste it here", cx);
-            return;
+        let mut images = Vec::new();
+        let mut link = None;
+        for entry in clipboard.into_entries() {
+            match entry {
+                ClipboardEntry::Image(image) => images.push(image.bytes.clone()),
+                ClipboardEntry::String(text) if link.is_none() => {
+                    link = magpie::capture::parse_link(text.text(), false);
+                }
+                _ => {}
+            }
         }
-        self.import_bytes(images, cx);
+        // Copying an image in a browser also copies its address; the image wins.
+        if !images.is_empty() {
+            self.import_bytes(images, cx);
+        } else if let Some(link) = link {
+            self.capture_link(link, cx);
+        } else {
+            self.toast(HINT, cx);
+        }
     }
 
     fn delete_selection(&mut self, cx: &mut Context<Self>) {
@@ -836,6 +1025,7 @@ impl Magpie {
             input.focus_handle(cx).focus(window, cx);
             self.zoom_input = Some(input);
             self.zoom_error = false;
+            self.link_input = None;
             self.help_open = false;
             self.rename = None;
             cx.notify();
@@ -858,7 +1048,7 @@ impl Magpie {
 
     fn pinch(&mut self, event: &PinchEvent, _: &mut Window, cx: &mut Context<Self>) {
         let anchor = [coord(event.position.x), coord(event.position.y)];
-        if self.rename.is_some() || self.zoom_input.is_some() || self.gesture.is_some() {
+        if self.editing_text() || self.gesture.is_some() {
             return;
         }
         let factor = 1.0 + event.delta as f64;
@@ -875,6 +1065,7 @@ impl Magpie {
             self.finish_rename(window, cx);
         }
         self.zoom_input = None;
+        self.link_input = None;
         self.board_menu = None;
         self.motion = None;
         self.help_open = false;
@@ -1012,7 +1203,7 @@ impl Magpie {
     }
 
     fn scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.rename.is_some() || self.zoom_input.is_some() || self.gesture.is_some() {
+        if self.editing_text() || self.gesture.is_some() {
             return;
         }
         let delta = event.delta.pixel_delta(pixels(40.0));
@@ -1059,6 +1250,15 @@ impl Magpie {
             match key {
                 "enter" => self.apply_zoom(window, cx),
                 "escape" => self.close_zoom(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.link_input.is_some() {
+            match key {
+                "enter" => self.submit_link(window, cx),
+                "escape" => self.close_link(window, cx),
                 _ => return,
             }
             cx.stop_propagation();
@@ -1120,6 +1320,8 @@ impl Magpie {
                     self.hand = false;
                     cx.notify();
                 }
+                // Cmd+L belongs to the browser's address bar.
+                "l" => self.toggle_link(window, cx),
                 "f" | "1" | "!" => self.fit(false, cx),
                 "2" | "@" => self.fit(true, cx),
                 "0" | ")" => self.zoom_at(self.center(), 1.0, true, cx),
@@ -1142,6 +1344,7 @@ impl Magpie {
                 "?" | "/" => {
                     self.help_open = !self.help_open;
                     self.zoom_input = None;
+                    self.link_input = None;
                     cx.notify();
                 }
                 _ => return,
@@ -1362,6 +1565,17 @@ impl Render for Magpie {
         }
         if let Some(input) = &self.zoom_input {
             root = root.child(self.zoom_menu(input.clone(), progress, cx));
+        }
+        if let Some(input) = &self.link_input {
+            root = root.child(self.link_menu(input.clone(), progress, cx));
+        }
+        // Menus above the toolbar cover its place while they're open.
+        if let Some(capture) = self
+            .capture
+            .as_ref()
+            .filter(|_| self.zoom_input.is_none() && self.link_input.is_none())
+        {
+            root = root.child(self.capture_status(capture, progress, cx));
         }
         if let Some(toast) = &self.toast {
             root = root.child(self.toast_view(toast, progress, cx));

@@ -9,6 +9,18 @@ use uuid::Uuid;
 pub const MAX_IMAGE_BYTES: usize = 100 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 24_000;
 const PREVIEW_SIZE: u32 = 2048;
+/// Captured pages are long. Their previews may be this tall, so text stays
+/// readable when zoomed in, while staying within common GPU texture limits.
+const PAGE_PREVIEW_HEIGHT: u32 = 8192;
+
+/// What an image is, which decides its preview and its size on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// A photo, picture, or screenshot from a file, a drop, or the clipboard.
+    Image,
+    /// A full-page website capture.
+    Page,
+}
 
 /// A decoded image, ready to store under the asset names in `item`.
 pub struct Prepared {
@@ -16,7 +28,7 @@ pub struct Prepared {
     pub preview_png: Vec<u8>,
 }
 
-pub fn prepare(bytes: &[u8], name: &str) -> Result<Prepared> {
+pub fn prepare(bytes: &[u8], name: &str, kind: Kind) -> Result<Prepared> {
     anyhow::ensure!(
         bytes.len() <= MAX_IMAGE_BYTES,
         "Images must be smaller than 100 MB"
@@ -41,12 +53,21 @@ pub fn prepare(bytes: &[u8], name: &str) -> Result<Prepared> {
     }
     let (width, height) = image.dimensions();
     anyhow::ensure!(width > 0 && height > 0, "Empty image");
+    let preview = match kind {
+        Kind::Image => image.thumbnail(PREVIEW_SIZE, PREVIEW_SIZE),
+        // A page that fits keeps its own pixels; one that doesn't shrinks to fit.
+        Kind::Page if width <= PREVIEW_SIZE && height <= PAGE_PREVIEW_HEIGHT => image,
+        Kind::Page => image.thumbnail(PREVIEW_SIZE, PAGE_PREVIEW_HEIGHT),
+    };
     let mut preview_png = Vec::new();
-    image
-        .thumbnail(PREVIEW_SIZE, PREVIEW_SIZE)
-        .write_to(&mut Cursor::new(&mut preview_png), image::ImageFormat::Png)?;
+    preview.write_to(&mut Cursor::new(&mut preview_png), image::ImageFormat::Png)?;
     let id = Uuid::new_v4();
-    let scale = (360.0 / width as f64).min(420.0 / height as f64).min(1.0);
+    let scale = match kind {
+        Kind::Image => (360.0 / width as f64).min(420.0 / height as f64),
+        // A page is read top to bottom: as wide as an image, as long as it is.
+        Kind::Page => 360.0 / width as f64,
+    }
+    .min(1.0);
     Ok(Prepared {
         item: ImageItem {
             id,
@@ -86,7 +107,7 @@ mod tests {
 
     #[test]
     fn previews_are_bounded_and_items_fit_the_canvas() {
-        let prepared = prepare(&png(4096, 1024), "wide.png").unwrap();
+        let prepared = prepare(&png(4096, 1024), "wide.png", Kind::Image).unwrap();
         let preview = image::load_from_memory(&prepared.preview_png).unwrap();
         assert_eq!(preview.dimensions(), (2048, 512));
         assert_eq!((prepared.item.width, prepared.item.height), (360.0, 90.0));
@@ -96,14 +117,36 @@ mod tests {
 
     #[test]
     fn invalid_and_oversized_input_is_rejected() {
-        assert!(prepare(b"not an image", "no.txt").is_err());
-        assert!(prepare(&vec![0; MAX_IMAGE_BYTES + 1], "huge.png").is_err());
+        assert!(prepare(b"not an image", "no.txt", Kind::Image).is_err());
+        assert!(prepare(&vec![0; MAX_IMAGE_BYTES + 1], "huge.png", Kind::Image).is_err());
     }
 
     #[test]
     fn names_are_sanitized() {
-        let prepared = prepare(&png(2, 2), "a\u{7}b\n.png").unwrap();
+        let prepared = prepare(&png(2, 2), "a\u{7}b\n.png", Kind::Image).unwrap();
         assert_eq!(prepared.item.name, "ab.png");
-        assert_eq!(prepare(&png(2, 2), " \n").unwrap().item.name, "Image");
+        assert_eq!(
+            prepare(&png(2, 2), " \n", Kind::Image).unwrap().item.name,
+            "Image"
+        );
+    }
+
+    #[test]
+    fn pages_keep_readable_previews_and_their_full_length() {
+        let prepared = prepare(&png(1280, 6400), "page", Kind::Page).unwrap();
+        let preview = image::load_from_memory(&prepared.preview_png).unwrap();
+        assert_eq!(preview.dimensions(), (1280, 6400));
+        assert_eq!((prepared.item.width, prepared.item.height), (360.0, 1800.0));
+
+        let prepared = prepare(&png(1280, 12_000), "long page", Kind::Page).unwrap();
+        let preview = image::load_from_memory(&prepared.preview_png).unwrap();
+        assert_eq!(preview.height(), 8192);
+        assert_eq!((prepared.item.width, prepared.item.height), (360.0, 3375.0));
+
+        // The same image from a file keeps the usual bounds.
+        let prepared = prepare(&png(1280, 6400), "tall.png", Kind::Image).unwrap();
+        let preview = image::load_from_memory(&prepared.preview_png).unwrap();
+        assert_eq!(preview.dimensions(), (410, 2048));
+        assert_eq!((prepared.item.width, prepared.item.height), (84.0, 420.0));
     }
 }
