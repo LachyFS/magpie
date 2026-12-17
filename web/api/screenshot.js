@@ -15,6 +15,9 @@ import puppeteer from "puppeteer-core";
 const WIDTH = 1280;
 const HEIGHT = 800;
 const MAX_HEIGHT = 12_000;
+// Chromium on Vercel draws without a GPU and can't make an image taller than
+// this: past it, a capture repeats the top of the page. Longer pages shrink to fit.
+const MAX_DRAWN_HEIGHT = 8192;
 const LOAD_TIMEOUT = 20_000;
 // Vercel caps function responses at 4.5 MB.
 const MAX_BYTES = 4_200_000;
@@ -311,7 +314,7 @@ async function capture(url) {
         type: "jpeg",
         quality,
         captureBeyondViewport: true,
-        clip: { x: 0, y: 0, width: WIDTH, height, scale },
+        clip: { x: 0, y: 0, width: WIDTH, height, scale: Math.min(scale, MAX_DRAWN_HEIGHT / height) },
       });
       if (image.byteLength <= MAX_BYTES) return { image, title };
     }
