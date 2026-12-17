@@ -58,7 +58,7 @@ The same app compiles to WebAssembly with GPUI's web platform. It renders with W
 
 Images arrive through the file picker, drag and drop, or paste. A **Get the desktop app** link in the sidebar opens the download page in a new tab.
 
-Website captures work in the browser too, with help from a server: a tab can't read another site's pixels, so the app asks the site's `api/screenshot` function ([`web/api/screenshot.js`](web/api/screenshot.js)) to render the page with headless Chromium. Vercel runs that function; a purely static host such as GitHub Pages or `python3 -m http.server` can't, and there the app says capture isn't available. `npm run preview --prefix web` serves the built site together with the function, using your installed Chrome (set `CHROME_PATH` to choose another).
+Website captures work in the browser too, with help from a server: a tab can't read another site's pixels, so the app asks the site's `api/screenshot` function ([`web/api/screenshot.js`](web/api/screenshot.js)) to render the page with headless Chromium. Pages longer than 8,192 px come back scaled down to that height, which is as tall as Chromium can draw there without a GPU. Vercel runs that function; a purely static host such as GitHub Pages or `python3 -m http.server` can't, and there the app says capture isn't available. `npm run preview --prefix web` serves the built site together with the function, using your installed Chrome (set `CHROME_PATH` to choose another).
 
 Build the site with:
 
