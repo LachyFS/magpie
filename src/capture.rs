@@ -2,8 +2,8 @@
 //!
 //! The desktop app drives a Chromium-based browser that is already installed
 //! (see [`browser`]). A browser tab can't read another site's pixels, so the
-//! web build asks the site's `api/screenshot` endpoint instead. Both capture a
-//! page at the same size.
+//! web build asks the site's `api/screenshot` endpoint instead. Both lay pages
+//! out at the same width; the desktop app draws them at a higher pixel ratio.
 
 #[cfg(not(target_family = "wasm"))]
 mod browser;
@@ -16,6 +16,10 @@ pub const PAGE_WIDTH: u32 = 1280;
 pub const VIEWPORT_HEIGHT: u32 = 800;
 /// Captures stop here, so an endless feed can't make an enormous image.
 pub const MAX_PAGE_HEIGHT: u32 = 12_000;
+/// Pages are drawn at twice their CSS size, as on a high-density display.
+pub const PIXEL_RATIO: u32 = 2;
+/// The tallest image GPUs commonly draw. Longer pages are drawn smaller to fit.
+pub const MAX_CAPTURE_HEIGHT: u32 = 16_384;
 const MAX_LINK_LENGTH: usize = 2048;
 
 /// A captured page.

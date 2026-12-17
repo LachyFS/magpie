@@ -12,6 +12,10 @@ const PREVIEW_SIZE: u32 = 2048;
 /// Captured pages are long. Their previews may be this tall, so text stays
 /// readable when zoomed in, while staying within common GPU texture limits.
 const PAGE_PREVIEW_HEIGHT: u32 = 8192;
+/// GPUI draws images without mipmaps, so one drawn far smaller than its pixels
+/// looks jagged. Page previews stay near the board's usual size; zoomed in, the
+/// board draws the sharper capture instead.
+const PAGE_PREVIEW_WIDTH: u32 = 1280;
 
 /// What an image is, which decides its preview and its size on the canvas.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,9 +60,13 @@ pub fn prepare(bytes: &[u8], name: &str, kind: Kind) -> Result<Prepared> {
     let preview = match kind {
         Kind::Image => image.thumbnail(PREVIEW_SIZE, PREVIEW_SIZE),
         // A page that fits keeps its own pixels; one that doesn't shrinks to fit.
-        Kind::Page if width <= PREVIEW_SIZE && height <= PAGE_PREVIEW_HEIGHT => image,
-        Kind::Page => image.thumbnail(PREVIEW_SIZE, PAGE_PREVIEW_HEIGHT),
+        Kind::Page if width <= PAGE_PREVIEW_WIDTH && height <= PAGE_PREVIEW_HEIGHT => image,
+        Kind::Page => image.thumbnail(PAGE_PREVIEW_WIDTH, PAGE_PREVIEW_HEIGHT),
     };
+    let detail_above = (kind == Kind::Page
+        && preview.width() < width
+        && width.max(height) <= crate::capture::MAX_CAPTURE_HEIGHT)
+        .then_some(preview.width());
     let mut preview_png = Vec::new();
     preview.write_to(&mut Cursor::new(&mut preview_png), image::ImageFormat::Png)?;
     let id = Uuid::new_v4();
@@ -78,6 +86,7 @@ pub fn prepare(bytes: &[u8], name: &str, kind: Kind) -> Result<Prepared> {
             y: 0.0,
             width: width as f64 * scale,
             height: height as f64 * scale,
+            detail_above,
         },
         preview_png,
     })
@@ -113,6 +122,7 @@ mod tests {
         assert_eq!((prepared.item.width, prepared.item.height), (360.0, 90.0));
         assert!(prepared.item.original.ends_with(".png"));
         assert!(prepared.item.asset.ends_with("-preview.png"));
+        assert_eq!(prepared.item.detail_above, None);
     }
 
     #[test]
@@ -137,11 +147,27 @@ mod tests {
         let preview = image::load_from_memory(&prepared.preview_png).unwrap();
         assert_eq!(preview.dimensions(), (1280, 6400));
         assert_eq!((prepared.item.width, prepared.item.height), (360.0, 1800.0));
+        assert_eq!(prepared.item.detail_above, None);
 
         let prepared = prepare(&png(1280, 12_000), "long page", Kind::Page).unwrap();
         let preview = image::load_from_memory(&prepared.preview_png).unwrap();
         assert_eq!(preview.height(), 8192);
         assert_eq!((prepared.item.width, prepared.item.height), (360.0, 3375.0));
+        assert_eq!(prepared.item.detail_above, Some(preview.width()));
+
+        // A high-density capture: the preview is half its size, the original its detail.
+        let prepared = prepare(&png(2560, 3000), "sharp page", Kind::Page).unwrap();
+        let preview = image::load_from_memory(&prepared.preview_png).unwrap();
+        assert_eq!(preview.dimensions(), (1280, 1500));
+        assert_eq!(
+            (prepared.item.width, prepared.item.height),
+            (360.0, 421.875)
+        );
+        assert_eq!(prepared.item.detail_above, Some(1280));
+
+        // Too tall for a GPU to draw whole: the board keeps to the preview.
+        let prepared = prepare(&png(100, 20_000), "endless", Kind::Page).unwrap();
+        assert_eq!(prepared.item.detail_above, None);
 
         // The same image from a file keeps the usual bounds.
         let prepared = prepare(&png(1280, 6400), "tall.png", Kind::Image).unwrap();

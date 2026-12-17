@@ -84,6 +84,10 @@ pub struct ImageItem {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    /// Website captures keep an original sharper than their preview. Once the
+    /// item is drawn wider than this many pixels, the board draws the original.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_above: Option<u32>,
 }
 
 impl ImageItem {
@@ -316,6 +320,7 @@ mod tests {
             y: 500.0,
             width: 400.0,
             height: 200.0,
+            detail_above: None,
         }
     }
     #[test]
