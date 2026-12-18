@@ -4,6 +4,6 @@
   "outputDirectory": "dist",
   "redirects": [
     { "source": "/download", "destination": "/", "permanent": true },
-    { "source": "/download/:path*", "destination": "/", "permanent": true }
+    { "source": "/download/(.*)", "destination": "/", "permanent": true }
   ]
 }
