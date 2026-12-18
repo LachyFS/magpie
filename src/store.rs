@@ -33,8 +33,8 @@ impl Store {
 
     /// A website capture's original, sharper than its preview, to draw when
     /// zoomed in.
-    pub fn original(&self, item: &ImageItem) -> Option<Resource> {
-        Some(Resource::Path(self.0.asset(&item.original).into()))
+    pub fn original(&self, item: &ImageItem) -> Resource {
+        Resource::Path(self.0.asset(&item.original).into())
     }
 
     /// Decoded preview pixels, for painting individual pixels at extreme zoom.

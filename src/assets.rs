@@ -52,8 +52,8 @@ impl AssetSource for Assets {
     }
 }
 
-/// Registers Inter for every platform. Browsers have no system font list, and
-/// bundling the face keeps metrics identical on macOS, Windows, and Linux.
+/// Registers the bundled Inter, which keeps text metrics identical on macOS,
+/// Windows, and Linux.
 pub fn load_fonts(cx: &App) -> anyhow::Result<()> {
     cx.text_system()
         .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())

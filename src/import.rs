@@ -92,7 +92,7 @@ pub fn prepare(bytes: &[u8], name: &str, kind: Kind) -> Result<Prepared> {
     })
 }
 
-/// File names come from the OS or the browser; keep them short and printable.
+/// Names come from files and web page titles; keep them short and printable.
 fn display_name(name: &str) -> String {
     let name: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
     if name.trim().is_empty() {

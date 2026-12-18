@@ -1178,7 +1178,6 @@ impl Magpie {
                     self.hand = false;
                     cx.notify();
                 }
-                // Cmd+L belongs to the browser's address bar.
                 "l" => self.toggle_link(window, cx),
                 "f" | "1" | "!" => self.fit(false, cx),
                 "2" | "@" => self.fit(true, cx),
@@ -1319,7 +1318,7 @@ impl Render for Magpie {
             let original = item
                 .detail_above
                 .filter(|&above| w * scale_factor > above as f64)
-                .and_then(|_| self.store.original(item));
+                .map(|_| self.store.original(item));
             if let Some(original) = &original {
                 shown_originals.insert(original.clone());
             }
