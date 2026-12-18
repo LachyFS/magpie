@@ -209,14 +209,7 @@ pub fn keys(shortcut: &str) -> Div {
 
 /// Whether to label shortcuts with ⌘ and ⌥ rather than Ctrl and Alt.
 pub fn mac_keys() -> bool {
-    #[cfg(target_family = "wasm")]
-    {
-        crate::web::is_mac()
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        cfg!(target_os = "macos")
-    }
+    cfg!(target_os = "macos")
 }
 
 /// Shortcut text with the platform's command key, e.g. `shortcut("cmd B")`.

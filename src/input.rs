@@ -694,11 +694,7 @@ pub fn init(cx: &mut App) {
             KeyBinding::new(select_all, SelectAll, Some("TextInput")),
             KeyBinding::new(copy, Copy, Some("TextInput")),
             KeyBinding::new(cut, Cut, Some("TextInput")),
+            KeyBinding::new(paste, Paste, Some("TextInput")),
         ]);
-        // Browsers only hand over clipboard text in their own paste event,
-        // which GPUI types into the field. Binding the keys would swallow it.
-        if cfg!(not(target_family = "wasm")) {
-            cx.bind_keys([KeyBinding::new(paste, Paste, Some("TextInput"))]);
-        }
     }
 }

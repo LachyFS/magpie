@@ -1,4 +1,4 @@
-//! Assets compiled into the binary, so the desktop and browser builds look identical.
+//! Assets compiled into the binary, so every install looks the same.
 use gpui::{App, AssetSource, Image, ImageFormat, SharedString};
 use std::{borrow::Cow, sync::Arc};
 
@@ -9,10 +9,8 @@ macro_rules! embedded {
 }
 
 const FILES: &[(&str, &[u8])] = embedded![
-    "icons/arrow-up-right.svg",
     "icons/check.svg",
     "icons/chevron-down.svg",
-    "icons/download.svg",
     "icons/fit.svg",
     "icons/globe.svg",
     "icons/hand.svg",
@@ -54,8 +52,8 @@ impl AssetSource for Assets {
     }
 }
 
-/// Registers Inter for every platform. Browsers have no system font list, and
-/// bundling the face keeps metrics identical on macOS, Windows, and Linux.
+/// Registers the bundled Inter, which keeps text metrics identical on macOS,
+/// Windows, and Linux.
 pub fn load_fonts(cx: &App) -> anyhow::Result<()> {
     cx.text_system()
         .add_fonts(FONTS.iter().map(|font| Cow::Borrowed(*font)).collect())

@@ -1,5 +1,5 @@
-//! Platform-neutral image import: validate, decode, orient, and build a preview.
-//! Native builds write the result to disk; the browser keeps it in IndexedDB.
+//! Image import: validate, decode, orient, and build a preview. `storage`
+//! writes the result to disk.
 use crate::model::ImageItem;
 use anyhow::{Context, Result};
 use image::{GenericImageView, ImageDecoder, ImageReader};
@@ -92,7 +92,7 @@ pub fn prepare(bytes: &[u8], name: &str, kind: Kind) -> Result<Prepared> {
     })
 }
 
-/// File names come from the OS or the browser; keep them short and printable.
+/// Names come from files and web page titles; keep them short and printable.
 fn display_name(name: &str) -> String {
     let name: String = name.chars().filter(|c| !c.is_control()).take(200).collect();
     if name.trim().is_empty() {
