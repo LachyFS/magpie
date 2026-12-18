@@ -2,11 +2,11 @@
 
 ## README screenshots
 
-The README screenshots are captures of the running app's browser build, which shares its interface code with the desktop app. They are not interface mockups and contain no user data.
+The README screenshots are captures of the running app's former browser build, which shared its interface code with the desktop app. They are not interface mockups and contain no user data.
 
 They were taken with Playwright in Chromium at a 1280×800 viewport and 2× device scale, then downscaled to 1280×800. The demo library started empty: boards were created and renamed, photos were imported through the file picker, and menus were opened with pointer input.
 
-To retake them, build and serve the site (see "In the browser" in the README), open it in a fresh browser profile, and repeat those steps:
+To retake them, run the desktop app with a fresh library (set `MAGPIE_DATA_DIR`) and repeat those steps:
 
 1. Rename the first board to **Field notes** and import its nine photos. Add **Studio references** (five photos), **Type specimens** (three photos), and an empty **Colour** board.
 2. `canvas.png`: Field notes with the centre image selected.
@@ -50,7 +50,7 @@ It writes to `docs/screenshots/` and downloads three demo photographs under the 
 
 ## Download page video
 
-`web/media/hero.mp4` is a frame-by-frame capture of the browser build with 84 photos on one board, while the camera pans and zooms on a seamless 17.5-second loop. It is encoded as H.264 at 1440×900 (CRF 29) with no audio. `hero-poster.jpg` is its first frame. The photos come from Picsum Photos under the [Unsplash License](https://unsplash.com/license):
+`web/media/hero.mp4` is a frame-by-frame capture of the former browser build with 84 photos on one board, while the camera pans and zooms on a seamless 17.5-second loop. It is encoded as H.264 at 1440×900 (CRF 29) with no audio. `hero-poster.jpg` is its first frame. The photos come from Picsum Photos under the [Unsplash License](https://unsplash.com/license):
 
 <details>
 <summary>Photographers</summary>

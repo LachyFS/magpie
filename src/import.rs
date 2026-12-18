@@ -1,5 +1,5 @@
-//! Platform-neutral image import: validate, decode, orient, and build a preview.
-//! Native builds write the result to disk; the browser keeps it in IndexedDB.
+//! Image import: validate, decode, orient, and build a preview. `storage`
+//! writes the result to disk.
 use crate::model::ImageItem;
 use anyhow::{Context, Result};
 use image::{GenericImageView, ImageDecoder, ImageReader};

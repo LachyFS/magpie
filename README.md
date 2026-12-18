@@ -5,7 +5,7 @@
 [![CI](https://github.com/LachyFS/magpie/actions/workflows/ci.yml/badge.svg)](https://github.com/LachyFS/magpie/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/LachyFS/magpie)](https://github.com/LachyFS/magpie/releases/latest)
 
-Collect what catches your eye. A native mood board app built in **Rust + GPUI**, with a dark infinite canvas and just a few floating controls. It also runs in the browser.
+Collect what catches your eye. A native mood board app built in **Rust + GPUI**, with a dark infinite canvas and just a few floating controls.
 
 [![Download for macOS Apple Silicon](https://img.shields.io/badge/macOS-Apple_Silicon-596d68?style=for-the-badge&logo=apple&logoColor=white&labelColor=17191b)](https://github.com/LachyFS/magpie/releases/download/v0.2.0/magpie-0.2.0-macos-aarch64.dmg)
 [![Download for Linux as a Debian package](https://img.shields.io/badge/Linux-DEB-596d68?style=for-the-badge&logo=linux&logoColor=white&labelColor=17191b)](https://github.com/LachyFS/magpie/releases/download/v0.2.0/magpie-0.2.0-linux-x86_64.deb)
@@ -52,22 +52,16 @@ Switch boards in one click. Each board's **⋯** menu renames or deletes it:
 
 These are captures of the running app. [Demo photo credits and screenshot instructions](docs/SCREENSHOTS.md).
 
-## In the browser
+## Download page
 
-The same app compiles to WebAssembly with GPUI's web platform. It renders with WebGPU, or WebGL2 where WebGPU is unavailable. Boards and images are stored in the browser's IndexedDB for that site, so they stay on your device and are separate from the desktop library. One tab edits the library at a time; a second tab offers to take over.
-
-Images arrive through the file picker, drag and drop, or paste. A **Get the desktop app** link in the sidebar opens the download page in a new tab.
-
-Website captures work in the browser too, with help from a server: a tab can't read another site's pixels, so the app asks the site's `api/screenshot` function ([`web/api/screenshot.js`](web/api/screenshot.js)) to render the page with headless Chromium. Pages longer than 8,192 px come back scaled down to that height, which is as tall as Chromium can draw there without a GPU. Vercel runs that function; a purely static host such as GitHub Pages or `python3 -m http.server` can't, and there the app says capture isn't available. `npm run preview --prefix web` serves the built site together with the function, using your installed Chrome (set `CHROME_PATH` to choose another).
-
-Build the site with:
+`web/` holds the download page, a static site built with Vite. Build it with an LTS release of Node, 22.17 or later:
 
 ```sh
-./scripts/build_web.sh
-python3 -m http.server --directory dist/web
+npm ci --prefix web --ignore-scripts
+npm run build --prefix web
 ```
 
-The script compiles the `wasm32-unknown-unknown` target, generates bindings, and bundles `web/` with Vite. It needs an LTS release of Node, 22.17 or later and the `wasm-bindgen` CLI at the version in `Cargo.lock`; if that CLI is missing, the script prints the install command. `dist/web/` is a static site: the app at the root and the download page at `download/`. Any static host works; the **Deploy site** workflow publishes it to GitHub Pages, and Vercel builds it from `web/vercel.json` (see [Releasing](docs/RELEASING.md)).
+The site lands in `web/dist/`. Any static host works; the **Deploy site** workflow publishes it to GitHub Pages, and Vercel builds it from `web/vercel.json` (see [Releasing](docs/RELEASING.md)).
 
 ## Build from source
 
@@ -87,14 +81,14 @@ sudo apt install build-essential pkg-config libxcb1-dev libxkbcommon-dev libxkbc
 
 You can also use `cargo run --locked` directly. The launch script adds Rust's default installation directory to `PATH` and uses optional local Linux libraries from `.local/` when present. The checked-in lockfile retains libc 0.2.186 for compatibility with GPUI's transitive xattr dependency.
 
-GitHub Actions builds Linux, macOS (both architectures), Windows, and the browser bundle, and audits Rust and npm dependencies for known vulnerabilities. Linux also runs the native end-to-end smoke test. macOS needs full Xcode with Metal command-line tools; Windows needs the MSVC toolchain and Windows SDK shader compiler. On Windows, launch development builds with `cargo run --locked`.
+GitHub Actions builds Linux, macOS (both architectures), Windows, and the download page, and audits Rust and npm dependencies for known vulnerabilities. Linux also runs the native end-to-end smoke test. macOS needs full Xcode with Metal command-line tools; Windows needs the MSVC toolchain and Windows SDK shader compiler. On Windows, launch development builds with `cargo run --locked`.
 
 For an optimized local build, use `cargo build --release --locked` and run `target/release/magpie` (`magpie.exe` on Windows). [Packaging and release instructions](docs/RELEASING.md).
 
 ## Using the canvas
 
 - Drop one or several image files anywhere, press **Ctrl/Cmd+O**, or paste a copied image. Imports preserve originals and create bounded previews in the background.
-- Paste a website link, or press **L** (the globe button) and type an address, to add a screenshot of the whole page. Pages are laid out 1280 px wide and captured up to 12,000 px long. The desktop app captures them at twice that pixel density, as a high-density display shows them (very long pages a little less, to stay within 16,384 px), and the board switches to that full capture when you zoom in past its preview. Before capturing, it asks the page to reduce motion and lets animations finish, so content that animates in isn't caught half-drawn. The desktop app uses Google Chrome, Microsoft Edge, Brave, or Chromium if one is installed, running it hidden with a fresh profile, so your own logins and cookies are never used; set `MAGPIE_BROWSER` to the executable of another Chromium-based browser. A capture takes a few seconds and can be cancelled.
+- Paste a website link, or press **L** (the globe button) and type an address, to add a screenshot of the whole page. Pages are laid out 1280 px wide and captured up to 12,000 px long. Magpie captures them at twice that pixel density, as a high-density display shows them (very long pages a little less, to stay within 16,384 px), and the board switches to that full capture when you zoom in past its preview. Before capturing, it asks the page to reduce motion and lets animations finish, so content that animates in isn't caught half-drawn. It uses Google Chrome, Microsoft Edge, Brave, or Chromium if one is installed, running it hidden with a fresh profile, so your own logins and cookies are never used; set `MAGPIE_BROWSER` to the executable of another Chromium-based browser. A capture takes a few seconds and can be cancelled.
 - Drag an image to move it. Select one image and drag its bottom-right handle to resize while preserving its aspect ratio.
 - Drag empty space to pan. Hold Space to pan from anywhere. Mouse-wheel and two-finger scrolling also pan; Shift+wheel pans horizontally. Hold Ctrl/Cmd while scrolling to zoom around the pointer. On macOS, pinch the trackpad to zoom.
 - Shift-click images to select several, or Shift-drag empty space to draw a selection rectangle.
@@ -126,7 +120,7 @@ For an optimized local build, use `cargo build --release --locked` and run `targ
 
 ## Your files
 
-Everything stays local. (Capturing a website loads it from the internet, of course. In the browser version, the page's address is sent to the site's capture function.) Boards and camera positions save automatically to `boards.json`; originals and previews live in the adjacent `images/` directory. Source files can be moved or deleted after import. Saves use a temporary file and atomic replacement; an unreadable library causes a startup error instead of being overwritten.
+Everything stays local. (Capturing a website loads it from the internet, of course.) Boards and camera positions save automatically to `boards.json`; originals and previews live in the adjacent `images/` directory. Source files can be moved or deleted after import. Saves use a temporary file and atomic replacement; an unreadable library causes a startup error instead of being overwritten.
 
 The default location follows the OS app-data convention (`~/.local/share/magpie` on Linux). Set `MAGPIE_DATA_DIR=/some/folder` for a separate library, or copy the entire data folder to back it up. Image assets are retained after deletion so undo never breaks; automatic cleanup is not implemented yet. Each library is locked while open, so two instances cannot overwrite one another.
 
@@ -146,4 +140,4 @@ python3 scripts/smoke_x11.py
 
 The library tests cover camera geometry, animated zoom anchoring, percentage parsing, extreme scales, adaptive grid density, undo history, file ownership, persistence, corruption handling, and concurrent access. Build the desktop binary before running the Linux smoke test (`cargo build --locked`). It drives a real GPUI window in an isolated X server: board creation and renaming, OS file drops, clipboard images, movement, resizing, pan, pointer-anchored zoom, custom percentages, extreme zoom rendering, fit selection, keyboard shortcuts, duplicate/delete/undo, and reopening the saved library. Install its additional dependencies on Ubuntu/Debian with `sudo apt install xvfb xdotool python3-xlib python3-pil mesa-vulkan-drivers`, then run it using `/usr/bin/python3 scripts/smoke_x11.py`.
 
-`src/model.rs` owns board state, camera geometry, and undo/redo. `src/navigation.rs` owns smooth camera transitions, zoom steps, and scale formatting. `src/canvas_image.rs` keeps image and selection rendering in viewport coordinates at extreme magnification. `src/storage.rs` owns validation, image import, and atomic persistence on desktop; `src/web.rs` provides IndexedDB storage and browser events. `src/store.rs` and `src/import.rs` choose between them. `src/app.rs` and `src/app/chrome.rs` implement the GPUI interface, and `src/theme.rs` holds its colours and glass surfaces. `src/input.rs` provides a native text field with clipboard, selection, and IME support, adapted from GPUI's Apache-licensed input example.
+`src/model.rs` owns board state, camera geometry, and undo/redo. `src/navigation.rs` owns smooth camera transitions, zoom steps, and scale formatting. `src/canvas_image.rs` keeps image and selection rendering in viewport coordinates at extreme magnification. `src/import.rs` validates and decodes images and builds their previews; `src/storage.rs` owns the library folder and atomic persistence, and `src/store.rs` connects it to the interface. `src/app.rs` and `src/app/chrome.rs` implement the GPUI interface, and `src/theme.rs` holds its colours and glass surfaces. `src/input.rs` provides a native text field with clipboard, selection, and IME support, adapted from GPUI's Apache-licensed input example.

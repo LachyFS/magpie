@@ -48,18 +48,16 @@ Install your GPU's Vulkan driver as well (`mesa-vulkan-drivers` for supported Me
 
 Use a current graphics driver. Older Mesa 23.x software Vulkan drivers can produce a blank GPUI window ([upstream report](https://github.com/zed-industries/zed/issues/16414)). The GUI test runs on Ubuntu 24.04 for its newer Mesa driver; compilation stays on Ubuntu 22.04 to retain the older glibc baseline.
 
-## Browser build and site
+## Download page
 
-CI builds the browser version on every change with `.github/workflows/web.yml`. It runs Clippy for `wasm32-unknown-unknown`, installs the `wasm-bindgen` CLI at the version in `Cargo.lock`, and runs `scripts/build_web.sh`. The result is uploaded as the `magpie-web` artifact: the app at the root and the download page at `download/`.
+CI builds the download page on every change with `.github/workflows/web.yml` and uploads it as the `magpie-site` artifact.
 
 GitHub Pages is not deployed automatically. To publish the site there:
 
 1. In the repository settings, open **Pages** and set the source to **GitHub Actions**. This only needs to happen once.
 2. Run the **Deploy site** workflow (`.github/workflows/pages.yml`) from the Actions tab, usually after publishing a release.
 
-To host it on Vercel instead, import the repository and set the project's **Root Directory** to `web`. Vercel then deploys every push. `web/vercel.json` runs `scripts/vercel_build.sh`, which installs the toolchain from `rust-toolchain.toml` and the `wasm-bindgen` CLI before calling `build_web.sh`, because Vercel's build image has no Rust. Each deploy compiles Magpie from scratch, so it takes several minutes.
-
-Vercel also deploys `web/api/screenshot.js`, the function that captures websites for the browser version, with headless Chromium from `@sparticuz/chromium`. `web/vercel.json` allows it 60 seconds and bundles Chromium's compressed binaries. Keep `puppeteer-core` on the major version that targets the same Chrome as `@sparticuz/chromium` (see [Puppeteer's Chromium support table](https://pptr.dev/chromium-support)). The function refuses addresses on private networks, including redirects and page requests that lead there, and requests that come from other sites. Anyone who can open the site can still start captures, so consider a [Vercel WAF](https://vercel.com/docs/vercel-firewall/vercel-waf) rate limit on `/api/screenshot`. GitHub Pages can't run the function; captures there report that they aren't available.
+To host it on Vercel instead, import the repository and set the project's **Root Directory** to `web`. Vercel then deploys every push. `web/vercel.json` builds the page with Vite and redirects `/download/`, where the page used to be, to the root.
 
 The download page reads the latest release from the GitHub API in the visitor's browser and links each platform to its asset. If the API is unreachable, the buttons fall back to the latest release page, so a deploy never needs a new release first.
 

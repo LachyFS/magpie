@@ -10,9 +10,12 @@ use gpui::{prelude::*, *};
 use magpie::import::Kind;
 use magpie::model::{Camera, History, ImageItem, Library};
 use magpie::navigation::{CameraTransition, format_zoom, grid_spacing, parse_zoom, step_zoom};
-use std::{collections::HashSet, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
-use web_time::Instant;
 
 mod chrome;
 
@@ -76,16 +79,11 @@ struct Toast {
     undo: bool,
 }
 
-#[cfg(not(target_family = "wasm"))]
-type CaptureCancel = magpie::capture::Cancel;
-#[cfg(target_family = "wasm")]
-type CaptureCancel = crate::web::Abort;
-
 /// A website on its way to the board.
 struct Capture {
     id: usize,
     site: SharedString,
-    cancel: CaptureCancel,
+    cancel: magpie::capture::Cancel,
 }
 
 pub struct Magpie {
@@ -117,23 +115,17 @@ pub struct Magpie {
     toast: Option<Toast>,
     toast_task: Option<Task<()>>,
     toasts: usize,
-    drop_hover: bool,
-    /// The browser library is open in a newer tab; this one is read-only.
-    elsewhere: bool,
     viewport: [f64; 2],
     /// Website captures' originals, drawn while zoomed in. They're large, so
     /// each is freed once it's off screen or the preview is enough again.
     originals: Entity<RetainAllImageCache>,
     shown_originals: HashSet<Resource>,
-    #[cfg(target_family = "wasm")]
-    _web_events: Task<()>,
 }
 
 impl Magpie {
     pub fn new(
         store: Store,
         library: Library,
-        elsewhere: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -148,19 +140,6 @@ impl Magpie {
             async {}
         })
         .detach();
-        // Browser tabs don't quit the app: they close, often inside the save debounce.
-        #[cfg(target_family = "wasm")]
-        {
-            let view = cx.weak_entity();
-            let mut app = cx.to_async();
-            crate::web::on_page_hide(move || {
-                let _ = view.update(&mut app, |this, cx| {
-                    if this.save_task.take().is_some() {
-                        this.write_library(cx);
-                    }
-                });
-            });
-        }
         let view = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             view.update(cx, |this, cx| this.prepare_close(cx))
@@ -197,53 +176,8 @@ impl Magpie {
             toast: None,
             toast_task: None,
             toasts: 0,
-            drop_hover: false,
-            elsewhere,
             viewport: [1280.0, 820.0],
-            #[cfg(target_family = "wasm")]
-            _web_events: Self::listen_to_browser(cx),
         }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn listen_to_browser(cx: &mut Context<Self>) -> Task<()> {
-        use crate::web::{Origin, WebEvent};
-        use futures::StreamExt;
-        let mut events = crate::web::events();
-        cx.spawn(async move |this, cx| {
-            while let Some(event) = events.next().await {
-                let alive = this.update(cx, |this, cx| match event {
-                    WebEvent::Files { files, origin } => {
-                        if origin == Origin::Paste && this.editing_text() {
-                            return;
-                        }
-                        let position = match origin {
-                            Origin::Drop(point) => point,
-                            Origin::Paste | Origin::Picker => this.import_anchor(),
-                        };
-                        this.import_files(files, position, cx);
-                    }
-                    // A link pasted into a text field belongs to the field.
-                    WebEvent::Link(link) => {
-                        if !this.editing_text() {
-                            this.capture_link(link, cx);
-                        }
-                    }
-                    WebEvent::DragHover(hover) => {
-                        this.drop_hover = hover;
-                        cx.notify();
-                    }
-                    WebEvent::SaveFailed(message) => this.toast(message, cx),
-                    WebEvent::Replaced => {
-                        this.elsewhere = true;
-                        cx.notify();
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
     }
 
     fn prepare_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -285,21 +219,8 @@ impl Magpie {
         cx.notify();
     }
 
-    /// Saves an edit. A browser tab can close without warning, and a write
-    /// that starts while the page unloads may never land, so there an edit is
-    /// written at once. The desktop app saves after a pause and when it quits.
-    fn save(&mut self, cx: &mut Context<Self>) {
-        if cfg!(target_family = "wasm") {
-            self.save_task = None;
-            self.write_library(cx);
-            cx.notify();
-        } else {
-            self.save_later(cx);
-        }
-    }
-
     /// Saves after a short pause, so pans and zooms don't write every frame.
-    fn save_later(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, cx: &mut Context<Self>) {
         self.save_task = Some(cx.spawn(async |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(350))
@@ -478,35 +399,27 @@ impl Magpie {
     }
 
     fn choose_images(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = cx;
-            crate::web::choose_files();
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let receiver = cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: true,
-                prompt: Some("Add to board".into()),
-            });
-            cx.spawn(async move |this, cx| match receiver.await {
-                Ok(Ok(Some(paths))) => {
-                    let _ = this.update(cx, |this, cx| {
-                        let anchor = this.import_anchor();
-                        this.import_paths(paths, anchor, cx);
-                    });
-                }
-                Ok(Err(error)) => {
-                    let _ = this.update(cx, |this, cx| {
-                        this.toast(format!("Couldn't open the file picker: {error}"), cx)
-                    });
-                }
-                _ => {}
-            })
-            .detach();
-        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Add to board".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |this, cx| {
+                    let anchor = this.import_anchor();
+                    this.import_paths(paths, anchor, cx);
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.toast(format!("Couldn't open the file picker: {error}"), cx)
+                });
+            }
+            _ => {}
+        })
+        .detach();
     }
 
     pub fn import_paths(
@@ -515,49 +428,17 @@ impl Magpie {
         position: [f64; 2],
         cx: &mut Context<Self>,
     ) {
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = (paths, position);
-            self.toast("Drop or paste images into the browser window", cx);
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let store = self.store.clone();
-            self.run_import(position, cx, move || {
-                let mut images = vec![];
-                let mut errors = vec![];
-                for path in paths {
-                    match store.import_path(&path) {
-                        Ok(image) => images.push(image),
-                        Err(error) => errors.push(format!(
-                            "{}: {error}",
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        )),
-                    }
-                }
-                (images, errors)
-            });
-        }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn import_files(
-        &mut self,
-        files: Vec<(String, Result<Vec<u8>, String>)>,
-        position: [f64; 2],
-        cx: &mut Context<Self>,
-    ) {
         let store = self.store.clone();
         self.run_import(position, cx, move || {
             let mut images = vec![];
             let mut errors = vec![];
-            for (name, bytes) in files {
-                match bytes
-                    .map_err(anyhow::Error::msg)
-                    .and_then(|bytes| store.import_bytes(&bytes, &name, Kind::Image))
-                {
+            for path in paths {
+                match store.import_path(&path) {
                     Ok(image) => images.push(image),
-                    Err(error) => errors.push(format!("{name}: {error}")),
+                    Err(error) => errors.push(format!(
+                        "{}: {error}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )),
                 }
             }
             (images, errors)
@@ -587,9 +468,6 @@ impl Magpie {
         cx: &mut Context<Self>,
         work: impl FnOnce() -> (Vec<ImageItem>, Vec<String>) + Send + 'static,
     ) {
-        if self.elsewhere {
-            return;
-        }
         if self.importing {
             self.toast("Adding images… one moment", cx);
             return;
@@ -682,9 +560,6 @@ impl Magpie {
     /// Captures the whole page at `link` and adds it to the board that was
     /// active when the capture started, where the view was then.
     fn capture_link(&mut self, link: String, cx: &mut Context<Self>) {
-        if self.elsewhere {
-            return;
-        }
         if let Some(capture) = &self.capture {
             self.toast(format!("Still capturing {}…", capture.site), cx);
             return;
@@ -693,7 +568,7 @@ impl Magpie {
         let id = self.captures;
         let board = self.library.active;
         let world = self.library.board().camera.world(self.import_anchor());
-        let cancel = CaptureCancel::default();
+        let cancel = magpie::capture::Cancel::default();
         let task = self.capture_task(link.clone(), cancel.clone(), cx);
         self.capture = Some(Capture {
             id,
@@ -711,32 +586,15 @@ impl Magpie {
     }
 
     /// Drives a local headless browser, which blocks, so off the UI thread.
-    #[cfg(not(target_family = "wasm"))]
     fn capture_task(
         &self,
         link: String,
-        cancel: CaptureCancel,
+        cancel: magpie::capture::Cancel,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<ImageItem>> {
         let store = self.store.clone();
         cx.background_executor().spawn(async move {
             let page = magpie::capture::capture(&link, &cancel)?;
-            let name = magpie::capture::image_name(&page.title, &link);
-            store.import_bytes(&page.image, &name, Kind::Page)
-        })
-    }
-
-    /// Asks the site's capture endpoint, since a tab can't read other sites.
-    #[cfg(target_family = "wasm")]
-    fn capture_task(
-        &self,
-        link: String,
-        cancel: CaptureCancel,
-        cx: &mut Context<Self>,
-    ) -> Task<anyhow::Result<ImageItem>> {
-        let store = self.store.clone();
-        cx.foreground_executor().spawn(async move {
-            let page = crate::web::capture(&link, &cancel).await?;
             let name = magpie::capture::image_name(&page.title, &link);
             store.import_bytes(&page.image, &name, Kind::Page)
         })
@@ -943,7 +801,7 @@ impl Magpie {
                 anchor,
             },
         ));
-        self.save_later(cx);
+        self.save(cx);
     }
 
     fn animate_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -952,7 +810,7 @@ impl Magpie {
             self.library.board_mut().camera = transition.sample(progress);
             if progress >= 1.0 {
                 self.motion = None;
-                self.save_later(cx);
+                self.save(cx);
             } else {
                 window.request_animation_frame();
             }
@@ -1002,7 +860,7 @@ impl Magpie {
         } else {
             self.motion = None;
             self.library.board_mut().camera = camera;
-            self.save_later(cx);
+            self.save(cx);
         }
     }
 
@@ -1245,7 +1103,7 @@ impl Magpie {
                 camera.x += coord(delta.x);
                 camera.y += coord(delta.y);
             }
-            self.save_later(cx);
+            self.save(cx);
         }
         cx.stop_propagation();
     }
@@ -1279,9 +1137,6 @@ impl Magpie {
             cx.stop_propagation();
             return;
         }
-        if self.elsewhere {
-            return;
-        }
         let command = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         if command {
             match key {
@@ -1291,9 +1146,6 @@ impl Magpie {
                 "b" => self.toggle_sidebar(window, cx),
                 "n" => self.new_board(window, cx),
                 "o" | "i" => self.choose_images(cx),
-                // Browsers only reveal clipboard images inside their own paste
-                // event, which fires when this keystroke is left alone.
-                "v" if cfg!(target_family = "wasm") => return,
                 "v" => self.paste(cx),
                 "a" => {
                     self.selected = self.library.board().images.iter().map(|i| i.id).collect();
@@ -1305,7 +1157,7 @@ impl Magpie {
                     self.undo(redo, window, cx);
                 }
                 "s" => self.save(cx),
-                "q" if cfg!(not(target_family = "wasm")) => {
+                "q" => {
                     if self.prepare_close(cx) {
                         cx.quit();
                     }
@@ -1619,9 +1471,6 @@ impl Render for Magpie {
         }
         if let Some(toast) = &self.toast {
             root = root.child(self.toast_view(toast, progress, cx));
-        }
-        if self.elsewhere {
-            root = root.child(self.elsewhere_overlay(cx));
         }
         root
     }

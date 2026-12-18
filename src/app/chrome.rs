@@ -174,49 +174,6 @@ impl Magpie {
                             .pb(px(8.))
                             .overflow_y_scroll()
                             .children(rows),
-                    )
-                    .when(cfg!(target_family = "wasm"), |panel| {
-                        panel.child(self.desktop_app_link(cx))
-                    }),
-            )
-    }
-
-    /// The browser build's quiet pointer to the native app.
-    pub(super) fn desktop_app_link(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex_shrink_0()
-            .p(px(7.))
-            .border_t_1()
-            .border_color(theme::hairline())
-            .child(
-                div()
-                    .id("desktop-app")
-                    .group("desktop-app")
-                    .h(px(34.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .rounded(px(9.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(rgb(MUTED))
-                    .hover(|s| s.bg(veil(0.045)).text_color(rgb(TEXT)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|_, _, _, _| {
-                        #[cfg(target_family = "wasm")]
-                        crate::web::open_download_page();
-                    }))
-                    .child(
-                        icon("icons/download.svg", rgb(MUTED))
-                            .size(px(15.))
-                            .group_hover("desktop-app", |s| s.text_color(rgb(ACCENT))),
-                    )
-                    .child(div().flex_1().child("Get the desktop app"))
-                    .child(
-                        icon("icons/arrow-up-right.svg", rgb(FAINT))
-                            .size(px(14.))
-                            .group_hover("desktop-app", |s| s.text_color(rgb(MUTED))),
                     ),
             )
     }
@@ -701,11 +658,7 @@ impl Magpie {
         progress: f64,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let note = if cfg!(target_family = "wasm") {
-            "Saves the whole page as an image. Magpie's server opens the page to capture it."
-        } else {
-            "Saves the whole page as an image, using Chrome, Edge, Brave, or Chromium on this computer."
-        };
+        let note = "Saves the whole page as an image, using Chrome, Edge, Brave, or Chromium on this computer.";
         div()
             .absolute()
             .bottom(px(68.))
@@ -1043,7 +996,7 @@ impl Magpie {
             .flex()
             .items_center()
             .justify_center()
-            .opacity(if self.drop_hover { 1. } else { 0. })
+            .opacity(0.)
             .drag_over::<ExternalPaths>(move |style, _, _, _| overlay(style))
             .child(
                 // This overlay stays mounted while invisible, so it must not
@@ -1059,47 +1012,6 @@ impl Magpie {
                     .text_color(rgb(TEXT))
                     .child(icon("icons/upload.svg", rgb(ACCENT)))
                     .child("Drop to add to this board"),
-            )
-    }
-
-    pub(super) fn elsewhere_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .id("elsewhere")
-            .absolute()
-            .size_full()
-            .bg(hsla(0., 0., 0., 0.55))
-            .flex()
-            .items_center()
-            .justify_center()
-            .occlude()
-            .child(
-                glass(18.)
-                    .w(px(360.))
-                    .p(px(24.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child("Magpie is open in another tab"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(MUTED))
-                            .child("Your boards stay in one place at a time, so edits never overwrite each other."),
-                    )
-                    .child(
-                        div().mt(px(10.)).flex().child(
-                            theme::primary_button("use-here", "Use Magpie here")
-                                .on_click(cx.listener(|_, _, _, _| {
-                                    #[cfg(target_family = "wasm")]
-                                    crate::web::use_here();
-                                })),
-                        ),
-                    ),
             )
     }
 

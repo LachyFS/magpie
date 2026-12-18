@@ -210,21 +210,6 @@ h1 {
   filter: brightness(1.05);
 }
 
-.ghost {
-  border: 1px solid var(--hairline);
-  background: var(--veil);
-}
-
-.ghost:hover {
-  background: rgba(255, 255, 255, 0.08);
-}
-
-.ghost svg {
-  width: 16px;
-  height: 16px;
-  color: var(--muted);
-}
-
 .meta {
   min-height: 1.6em;
   margin: 16px 0 0;

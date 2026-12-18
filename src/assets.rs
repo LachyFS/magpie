@@ -1,4 +1,4 @@
-//! Assets compiled into the binary, so the desktop and browser builds look identical.
+//! Assets compiled into the binary, so every install looks the same.
 use gpui::{App, AssetSource, Image, ImageFormat, SharedString};
 use std::{borrow::Cow, sync::Arc};
 
@@ -9,10 +9,8 @@ macro_rules! embedded {
 }
 
 const FILES: &[(&str, &[u8])] = embedded![
-    "icons/arrow-up-right.svg",
     "icons/check.svg",
     "icons/chevron-down.svg",
-    "icons/download.svg",
     "icons/fit.svg",
     "icons/globe.svg",
     "icons/hand.svg",

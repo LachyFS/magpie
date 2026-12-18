@@ -1,13 +1,9 @@
 //! Website captures: a link becomes a full-page screenshot on the board.
 //!
-//! The desktop app drives a Chromium-based browser that is already installed
-//! (see [`browser`]). A browser tab can't read another site's pixels, so the
-//! web build asks the site's `api/screenshot` endpoint instead. Both lay pages
-//! out at the same width; the desktop app draws them at a higher pixel ratio.
+//! Magpie drives a Chromium-based browser that is already installed (see
+//! [`browser`]).
 
-#[cfg(not(target_family = "wasm"))]
 mod browser;
-#[cfg(not(target_family = "wasm"))]
 pub use browser::{Cancel, capture, find_browser};
 
 /// The width pages are laid out at, in CSS pixels.
