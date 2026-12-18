@@ -7,7 +7,7 @@ use super::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use image::{
-    ImageFormat, RgbaImage,
+    ExtendedColorType, ImageEncoder, ImageFormat, RgbaImage,
     codecs::png::{CompressionType, FilterType, PngEncoder},
     imageops,
 };
@@ -43,8 +43,9 @@ const SLICE_HEIGHT: f64 = 1024.0;
 
 /// Runs in the page once it has loaded. Scrolling through it once wakes lazy
 /// images and scroll-triggered content, letting each step's animations play
-/// out; then it waits briefly for images and fonts, returns to the top, and
-/// pauses videos and animations so the slices of the capture line up.
+/// out; then it returns to the top, draws sections Chrome skips while they're
+/// off screen, waits briefly for images and fonts, and pauses videos and
+/// animations so the slices of the capture line up.
 /// Animations are left to finish on their own: jumping them to the end can
 /// drop images a site swaps in when they're done.
 const SETTLE: &str = r#"(async () => {
@@ -64,6 +65,11 @@ const SETTLE: &str = r#"(async () => {
     await still(1500);
   }
   scrollTo({ top: 0, behavior: "instant" });
+  for (const element of document.querySelectorAll("*")) {
+    if (getComputedStyle(element).contentVisibility === "auto") {
+      element.style.setProperty("content-visibility", "visible", "important");
+    }
+  }
   const loading = [...document.images]
     .filter((image) => !image.complete)
     .map((image) => new Promise((resolve) => {
@@ -76,6 +82,7 @@ const SETTLE: &str = r#"(async () => {
   await wait(300);
   for (const video of document.querySelectorAll("video")) video.pause();
   for (const animation of document.getAnimations()) animation.pause();
+  for (const svg of document.querySelectorAll("svg")) svg.pauseAnimations();
   return document.title;
 })()"#;
 
@@ -432,15 +439,16 @@ impl DevTools {
             filled += slice.height();
             top += SLICE_HEIGHT;
         }
-        let mut page = page.context("The browser returned no image")?;
-        let width = page.width();
-        let page = imageops::crop(&mut page, 0, 0, width, filled).to_image();
+        let page = page.context("The browser returned no image")?;
+        let filled_bytes = page.width() as usize * filled as usize * 4;
         let mut image = Vec::new();
-        page.write_with_encoder(PngEncoder::new_with_quality(
-            &mut image,
-            CompressionType::Fast,
-            FilterType::Adaptive,
-        ))?;
+        PngEncoder::new_with_quality(&mut image, CompressionType::Fast, FilterType::Adaptive)
+            .write_image(
+                &page.as_raw()[..filled_bytes],
+                page.width(),
+                filled,
+                ExtendedColorType::Rgba8,
+            )?;
         Ok(Page { image, title })
     }
 

@@ -62,7 +62,6 @@ impl Store {
     pub fn original(&self, item: &ImageItem) -> Option<Resource> {
         #[cfg(not(target_family = "wasm"))]
         {
-            item.detail_above?;
             Some(Resource::Path(self.0.asset(&item.original).into()))
         }
         #[cfg(target_family = "wasm")]
