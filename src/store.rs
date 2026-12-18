@@ -1,6 +1,6 @@
 //! The app's view of persistence. Desktop builds use the locked folder in
 //! `magpie::storage`; the browser build keeps the same files in IndexedDB.
-use gpui::{App, ImageSource, RenderImage, Window};
+use gpui::{App, ImageSource, RenderImage, Resource, Window};
 use magpie::import::Kind;
 use magpie::model::{ImageItem, Library};
 use std::sync::Arc;
@@ -54,6 +54,20 @@ impl Store {
                     Vec::new(),
                 ))),
             }
+        }
+    }
+
+    /// A website capture's original, sharper than its preview, to draw when
+    /// zoomed in. The browser keeps only previews in memory, so it has none.
+    pub fn original(&self, item: &ImageItem) -> Option<Resource> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Some(Resource::Path(self.0.asset(&item.original).into()))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = item;
+            None
         }
     }
 

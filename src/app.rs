@@ -121,6 +121,10 @@ pub struct Magpie {
     /// The browser library is open in a newer tab; this one is read-only.
     elsewhere: bool,
     viewport: [f64; 2],
+    /// Website captures' originals, drawn while zoomed in. They're large, so
+    /// each is freed once it's off screen or the preview is enough again.
+    originals: Entity<RetainAllImageCache>,
+    shown_originals: HashSet<Resource>,
     #[cfg(target_family = "wasm")]
     _web_events: Task<()>,
 }
@@ -185,6 +189,8 @@ impl Magpie {
             link_error: false,
             capture: None,
             captures: 0,
+            originals: RetainAllImageCache::new(cx),
+            shown_originals: HashSet::new(),
             motion: None,
             importing: false,
             save_task: None,
@@ -1444,6 +1450,8 @@ impl Render for Magpie {
                 .size_full(),
             );
 
+        let scale_factor = window.scale_factor() as f64;
+        let mut shown_originals = HashSet::new();
         for item in &board.images {
             let p = camera.screen([item.x, item.y]);
             let w = item.width * camera.zoom;
@@ -1456,8 +1464,22 @@ impl Render for Magpie {
                 continue;
             }
             let selected = self.selected.contains(&item.id);
+            let original = item
+                .detail_above
+                .filter(|&above| w * scale_factor > above as f64)
+                .and_then(|_| self.store.original(item));
+            if let Some(original) = &original {
+                shown_originals.insert(original.clone());
+            }
             if w.max(h) > 1_000_000.0 {
-                let data = self.store.render_image(&item.asset, window, cx);
+                let data = original
+                    .as_ref()
+                    .and_then(|original| {
+                        self.originals
+                            .update(cx, |cache, cx| cache.load(original, window, cx))
+                    })
+                    .and_then(Result::ok)
+                    .or_else(|| self.store.render_image(&item.asset, window, cx));
                 root = root.child(crate::canvas_image::magnified_image(
                     item, camera, viewport, data,
                 ));
@@ -1497,7 +1519,20 @@ impl Render for Magpie {
                                 .size_full()
                                 .rounded(px(radius))
                                 .object_fit(ObjectFit::Contain),
-                        ),
+                        )
+                        // The preview stays underneath while the original loads.
+                        .when_some(original, |frame, original| {
+                            frame.child(
+                                img(ImageSource::Resource(original))
+                                    .image_cache(&self.originals)
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .rounded(px(radius))
+                                    .object_fit(ObjectFit::Contain),
+                            )
+                        }),
                 );
             }
             if selected {
@@ -1524,6 +1559,11 @@ impl Render for Magpie {
                 }
             }
         }
+        for gone in self.shown_originals.difference(&shown_originals) {
+            self.originals
+                .update(cx, |cache, cx| cache.remove(gone, window, cx));
+        }
+        self.shown_originals = shown_originals;
         if let Some(Gesture::Marquee { start, end }) = self.gesture {
             root = root.child(
                 div()

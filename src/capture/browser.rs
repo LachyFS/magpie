@@ -2,8 +2,15 @@
 //! Chrome, Edge, Brave, or Chromium. Each capture starts the browser headless
 //! with a throwaway profile, so it never sees the person's own cookies or
 //! history, and talks to it over the DevTools protocol on a local WebSocket.
-use super::{MAX_PAGE_HEIGHT, PAGE_WIDTH, Page, VIEWPORT_HEIGHT, site};
+use super::{
+    MAX_CAPTURE_HEIGHT, MAX_PAGE_HEIGHT, PAGE_WIDTH, PIXEL_RATIO, Page, VIEWPORT_HEIGHT, site,
+};
 use anyhow::{Context, Result, anyhow, bail};
+use image::{
+    ExtendedColorType, ImageEncoder, ImageFormat, RgbaImage,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+    imageops,
+};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -29,17 +36,53 @@ const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const NO_BROWSER: &str = "Capturing websites needs Chrome, Edge, Brave, or Chromium installed";
 const CANCELLED: &str = "Capture cancelled";
 
-/// Runs in the page once it has loaded. Scrolling through it once wakes lazy
-/// images and scroll-triggered content; then it waits briefly for images and
-/// fonts, and returns to the top.
+/// Pages are captured in slices this tall, in CSS pixels. Chrome draws a
+/// screenshot all at once, and a long, busy page can exhaust its drawing memory,
+/// leaving parts of the capture blank.
+const SLICE_HEIGHT: f64 = 1024.0;
+
+/// Runs in the page once it has loaded. It first draws sections Chrome skips
+/// while they're off screen. Scrolling through the page once wakes lazy images
+/// and scroll-triggered content, letting each step's animations play out; then
+/// it returns to the top, waits briefly for images and fonts, and pauses videos
+/// and animations so the slices of the capture line up.
+/// Animations are left to finish on their own: jumping them to the end can
+/// drop images a site swaps in when they're done.
 const SETTLE: &str = r#"(async () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const deadline = performance.now() + 15000;
+  const playing = (animation) =>
+    animation.playState === "running" &&
+    Number.isFinite(animation.effect?.getComputedTiming().endTime);
+  const still = async (limit) => {
+    const until = Math.min(performance.now() + limit, deadline);
+    while (performance.now() < until && document.getAnimations().some(playing)) await wait(100);
+  };
+  // Draws `content-visibility: auto` sections, which Chrome skips off screen.
+  // Keeps the layout, style, and paint containment `auto` implies, so nothing
+  // in them moves.
+  const reveal = () => {
+    for (const element of document.querySelectorAll("*")) {
+      const style = getComputedStyle(element);
+      if (style.contentVisibility !== "auto") continue;
+      if (style.contain !== "strict" && style.contain !== "content") {
+        const contain = new Set(style.contain === "none" ? [] : style.contain.split(" "));
+        for (const kind of ["layout", "style", "paint"]) contain.add(kind);
+        element.style.setProperty("contain", [...contain].join(" "), "important");
+      }
+      element.style.setProperty("content-visibility", "visible", "important");
+    }
+  };
+  reveal();
   const end = Math.min(document.documentElement.scrollHeight, MAX_HEIGHT);
   for (let y = 0; y < end; y += Math.max(innerHeight * 0.75, 200)) {
     scrollTo({ top: y, behavior: "instant" });
-    await wait(100);
+    await wait(150);
+    await still(1500);
   }
   scrollTo({ top: 0, behavior: "instant" });
+  // Again, for sections the page added while scrolling.
+  reveal();
   const loading = [...document.images]
     .filter((image) => !image.complete)
     .map((image) => new Promise((resolve) => {
@@ -47,7 +90,12 @@ const SETTLE: &str = r#"(async () => {
       image.addEventListener("error", resolve, { once: true });
     }));
   await Promise.race([Promise.all([document.fonts && document.fonts.ready, ...loading]), wait(5000)]);
-  await wait(400);
+  await wait(150);
+  await still(3000);
+  await wait(300);
+  for (const video of document.querySelectorAll("video")) video.pause();
+  for (const animation of document.getAnimations()) animation.pause();
+  for (const svg of document.querySelectorAll("svg")) svg.pauseAnimations();
   return document.title;
 })()"#;
 
@@ -356,9 +404,15 @@ impl DevTools {
             json!({
                 "width": PAGE_WIDTH,
                 "height": VIEWPORT_HEIGHT,
-                "deviceScaleFactor": 1,
+                "deviceScaleFactor": PIXEL_RATIO,
                 "mobile": false,
             }),
+        )?;
+        // Many sites then show content in its final place instead of animating
+        // it in, which a capture would catch half-drawn.
+        self.send(
+            "Emulation.setEmulatedMedia",
+            json!({ "features": [{ "name": "prefers-reduced-motion", "value": "reduce" }] }),
         )?;
         self.events.clear();
         let navigation = self.send("Page.navigate", json!({ "url": link }))?;
@@ -382,21 +436,62 @@ impl DevTools {
             .unwrap_or(VIEWPORT_HEIGHT as f64)
             .ceil()
             .clamp(1.0, MAX_PAGE_HEIGHT as f64);
+        // Pixels per CSS pixel. Long pages get fewer, to fit the tallest image.
+        // Counted in 1024ths, so every slice is a whole number of pixels tall.
+        let ratio = ((MAX_CAPTURE_HEIGHT as f64 / height).min(PIXEL_RATIO as f64) * 1024.0).floor()
+            / 1024.0;
+        let mut page: Option<RgbaImage> = None;
+        let mut filled = 0;
+        let mut top = 0.0;
+        while top < height {
+            let slice = self.capture_slice(top, SLICE_HEIGHT.min(height - top), ratio)?;
+            let page = page.get_or_insert_with(|| {
+                RgbaImage::new(slice.width(), (height * ratio).ceil() as u32)
+            });
+            imageops::replace(page, &slice, 0, filled.into());
+            filled += slice.height();
+            top += SLICE_HEIGHT;
+        }
+        let page = page.context("The browser returned no image")?;
+        let filled_bytes = page.width() as usize * filled as usize * 4;
+        let mut image = Vec::new();
+        PngEncoder::new_with_quality(&mut image, CompressionType::Fast, FilterType::Adaptive)
+            .write_image(
+                &page.as_raw()[..filled_bytes],
+                page.width(),
+                filled,
+                ExtendedColorType::Rgba8,
+            )?;
+        Ok(Page { image, title })
+    }
+
+    /// Draws `height` CSS pixels of the page from `top`, at `ratio` pixels each.
+    fn capture_slice(&mut self, top: f64, height: f64, ratio: f64) -> Result<RgbaImage> {
         let shot = self.send(
             "Page.captureScreenshot",
             json!({
                 "format": "png",
                 "captureBeyondViewport": true,
-                "clip": { "x": 0, "y": 0, "width": PAGE_WIDTH, "height": height, "scale": 1 },
+                "clip": {
+                    "x": 0,
+                    "y": top,
+                    "width": PAGE_WIDTH,
+                    "height": height,
+                    "scale": ratio / PIXEL_RATIO as f64,
+                },
             }),
         )?;
         let data = shot["data"]
             .as_str()
             .context("The browser returned no image")?;
-        let image = data_encoding::BASE64
+        let bytes = data_encoding::BASE64
             .decode(data.as_bytes())
             .context("The browser returned an unreadable image")?;
-        Ok(Page { image, title })
+        Ok(
+            image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+                .context("The browser returned an unreadable image")?
+                .into_rgba8(),
+        )
     }
 
     fn evaluate(&mut self, expression: &str) -> Result<Value> {
@@ -550,8 +645,8 @@ mod tests {
         let link = std::env::var("MAGPIE_CAPTURE_URL").unwrap_or("https://example.com/".into());
         let page = capture(&link, &Cancel::default()).unwrap();
         let image = image::load_from_memory(&page.image).unwrap();
-        assert_eq!(image.width(), PAGE_WIDTH);
-        assert!(image.height() >= 1 && image.height() <= MAX_PAGE_HEIGHT);
+        assert!(image.width() > PAGE_WIDTH && image.width() <= PAGE_WIDTH * PIXEL_RATIO);
+        assert!(image.height() >= 1 && image.height() <= MAX_CAPTURE_HEIGHT);
         if let Ok(path) = std::env::var("MAGPIE_CAPTURE_OUT") {
             std::fs::write(path, &page.image).unwrap();
         }
