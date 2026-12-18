@@ -58,19 +58,22 @@ const SETTLE: &str = r#"(async () => {
     const until = Math.min(performance.now() + limit, deadline);
     while (performance.now() < until && document.getAnimations().some(playing)) await wait(100);
   };
-  // Draw `content-visibility: auto` sections, which Chrome skips off screen.
-  // Keep the layout, style, and paint containment `auto` implies, so nothing
+  // Draws `content-visibility: auto` sections, which Chrome skips off screen.
+  // Keeps the layout, style, and paint containment `auto` implies, so nothing
   // in them moves.
-  for (const element of document.querySelectorAll("*")) {
-    const style = getComputedStyle(element);
-    if (style.contentVisibility !== "auto") continue;
-    if (style.contain !== "strict" && style.contain !== "content") {
-      const contain = new Set(style.contain === "none" ? [] : style.contain.split(" "));
-      for (const kind of ["layout", "style", "paint"]) contain.add(kind);
-      element.style.setProperty("contain", [...contain].join(" "), "important");
+  const reveal = () => {
+    for (const element of document.querySelectorAll("*")) {
+      const style = getComputedStyle(element);
+      if (style.contentVisibility !== "auto") continue;
+      if (style.contain !== "strict" && style.contain !== "content") {
+        const contain = new Set(style.contain === "none" ? [] : style.contain.split(" "));
+        for (const kind of ["layout", "style", "paint"]) contain.add(kind);
+        element.style.setProperty("contain", [...contain].join(" "), "important");
+      }
+      element.style.setProperty("content-visibility", "visible", "important");
     }
-    element.style.setProperty("content-visibility", "visible", "important");
-  }
+  };
+  reveal();
   const end = Math.min(document.documentElement.scrollHeight, MAX_HEIGHT);
   for (let y = 0; y < end; y += Math.max(innerHeight * 0.75, 200)) {
     scrollTo({ top: y, behavior: "instant" });
@@ -78,6 +81,8 @@ const SETTLE: &str = r#"(async () => {
     await still(1500);
   }
   scrollTo({ top: 0, behavior: "instant" });
+  // Again, for sections the page added while scrolling.
+  reveal();
   const loading = [...document.images]
     .filter((image) => !image.complete)
     .map((image) => new Promise((resolve) => {
